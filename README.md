@@ -236,8 +236,14 @@ LORE_PATH=/tmp/example-lore lore check
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
+cargo audit
 cargo build --release
 ```
+
+`lore` requires Rust 1.89 or newer, which is where `std` gained the file-locking
+API used to guard the wiki. `cargo test` runs both the unit tests and the
+end-to-end tests in `tests/cli.rs`, which drive the built binary against
+temporary wikis.
 
 Run formatting, linting, and tests together with:
 

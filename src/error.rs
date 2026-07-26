@@ -61,7 +61,7 @@ pub enum Error {
     #[error("{0}")]
     SerializeToml(#[from] toml::ser::Error),
     #[error("{0}")]
-    SerializeYaml(#[from] serde_yaml::Error),
+    SerializeYaml(#[from] serde_yaml_ng::Error),
 
     // ---- configuration ----
     #[error("docs path cannot be empty")]
@@ -146,7 +146,7 @@ pub enum Error {
     InvalidFrontmatter {
         path: PathBuf,
         #[source]
-        source: serde_yaml::Error,
+        source: serde_yaml_ng::Error,
     },
     #[error("invalid metadata {}: {source}", path.display())]
     InvalidSidecar {

@@ -1,0 +1,648 @@
+//! End-to-end tests that drive the built `lore` binary.
+//!
+//! Every test runs against its own temporary wiki with both `LORE_CONFIG` and
+//! `LORE_PATH` set, so nothing here can reach the developer's real config or docs.
+//! `VISUAL` is always removed and `EDITOR` always set, so a test can never fall
+//! through to an interactive editor and hang.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+const LORE: &str = env!("CARGO_BIN_EXE_lore");
+
+struct Output {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+struct Fixture {
+    home: PathBuf,
+    wiki: PathBuf,
+    config: PathBuf,
+    editor: PathBuf,
+    appender: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let unique = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let home = std::env::temp_dir().join(format!("lore-cli-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+
+        let fixture = Self {
+            wiki: home.join("wiki"),
+            config: home.join("config.toml"),
+            editor: home.join("editor.sh"),
+            appender: home.join("appender.sh"),
+            home,
+        };
+        fixture.write_editors();
+        fixture
+    }
+
+    /// A POSIX-sh stand-in for `$EDITOR` that fills in the empty `summary` field
+    /// of every file it is handed, which is what a human would do with the template.
+    fn write_editors(&self) {
+        fs::write(
+            &self.appender,
+            "#!/bin/sh\nfor target in \"$@\"; do\n  printf '%s\\n' 'Appended by the test editor.' >> \"$target\"\ndone\n",
+        )
+        .unwrap();
+        fs::write(
+            &self.editor,
+            "#!/bin/sh\n\
+             for target in \"$@\"; do\n\
+             \x20 output=\"$target.edited\"\n\
+             \x20 while IFS= read -r line; do\n\
+             \x20   case \"$line\" in\n\
+             \x20     summary:*) printf '%s\\n' \"summary: Written by the test editor\" ;;\n\
+             \x20     summary\\ =*) printf '%s\\n' 'summary = \"Written by the test editor\"' ;;\n\
+             \x20     *) printf '%s\\n' \"$line\" ;;\n\
+             \x20   esac\n\
+             \x20 done < \"$target\" > \"$output\"\n\
+             \x20 mv \"$output\" \"$target\"\n\
+             done\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for script in [&self.editor, &self.appender] {
+                fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(LORE);
+        command
+            .env("LORE_CONFIG", &self.config)
+            .env_remove("VISUAL")
+            // Overridden per-test where the editor actually matters; `true` keeps
+            // any unexpected editor launch from blocking.
+            .env("EDITOR", "true");
+        command
+    }
+
+    /// Runs `lore` with `LORE_PATH` pointing at this fixture's wiki.
+    fn run(&self, arguments: &[&str]) -> Output {
+        let mut command = self.command();
+        command.env("LORE_PATH", &self.wiki);
+        run(command, arguments)
+    }
+
+    /// Runs `lore` without `LORE_PATH`, so the location must come from the saved config.
+    fn run_without_path(&self, arguments: &[&str]) -> Output {
+        run(self.command(), arguments)
+    }
+
+    /// Runs `lore` with the summary-filling editor installed.
+    fn run_editing(&self, arguments: &[&str]) -> Output {
+        let mut command = self.command();
+        command
+            .env("LORE_PATH", &self.wiki)
+            .env("EDITOR", &self.editor);
+        run(command, arguments)
+    }
+
+    fn run_with_editor(&self, editor: &str, arguments: &[&str]) -> Output {
+        let mut command = self.command();
+        command.env("LORE_PATH", &self.wiki).env("EDITOR", editor);
+        run(command, arguments)
+    }
+
+    fn init(&self) -> &Self {
+        let output = self.run_without_path(&["init", self.wiki.to_str().unwrap()]);
+        assert!(output.success(), "init failed: {}", output.stderr);
+        self
+    }
+
+    /// Writes a already-valid document straight to disk, skipping the editor.
+    fn write_document(&self, kind: &str, domain: &str, slug: &str, body: &str) -> PathBuf {
+        let directory = self.wiki.join(kind).join(domain);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{slug}.md"));
+        let singular = kind.trim_end_matches('s');
+        fs::write(
+            &path,
+            format!(
+                "---\ntitle: {slug}\nsummary: Summary for {slug}\ntags:\n  - {domain}\n\
+                 kind: {singular}\ndomain: {domain}\nslug: {slug}\n---\n\n{body}\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn drafts(&self) -> Vec<PathBuf> {
+        let drafts = self.wiki.join(".lore-drafts");
+        match fs::read_dir(&drafts) {
+            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn run(mut command: Command, arguments: &[&str]) -> Output {
+    let output = command
+        .args(arguments)
+        .output()
+        .expect("failed to run lore");
+    Output {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+// ---- dispatch and argument handling ----
+
+#[test]
+fn help_and_version_do_not_require_a_wiki() {
+    let fixture = Fixture::new();
+    for arguments in [&["--help"], &["-h"]] {
+        let output = fixture.run(arguments);
+        assert!(output.success(), "{arguments:?} failed: {}", output.stderr);
+        assert!(output.stdout.contains("Usage:"));
+    }
+    for arguments in [&["--version"], &["-v"]] {
+        let output = fixture.run(arguments);
+        assert!(output.success());
+        assert!(output.stdout.starts_with("lore "));
+    }
+}
+
+#[test]
+fn unknown_options_are_rejected() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let output = fixture.run(&["--bogus"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains("unknown option `--bogus`"));
+}
+
+#[test]
+fn commands_refuse_an_uninitialized_wiki() {
+    let fixture = Fixture::new();
+    for arguments in [vec!["check"], vec!["list"], vec!["show", "anything"]] {
+        let output = fixture.run(&arguments);
+        assert_eq!(output.code, Some(1), "{arguments:?} should have failed");
+        assert!(output.stderr.contains("not initialized"));
+    }
+}
+
+// ---- init ----
+
+#[test]
+fn init_creates_the_layout_and_persists_the_location() {
+    let fixture = Fixture::new();
+    let output = fixture.run_without_path(&["init", fixture.wiki.to_str().unwrap()]);
+
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.contains("Initialized lore at"));
+    assert!(fixture.wiki.join("principles").is_dir());
+    assert!(fixture.wiki.join("recipes").is_dir());
+    assert!(fixture.wiki.join(".lore.toml").is_file());
+    assert!(fixture.config.is_file());
+
+    // The saved config alone is enough to find the wiki again.
+    let check = fixture.run_without_path(&["check"]);
+    assert!(check.success(), "{}", check.stderr);
+}
+
+#[test]
+fn init_rejects_more_than_one_path() {
+    let fixture = Fixture::new();
+    let output = fixture.run_without_path(&["init", "/tmp/one", "/tmp/two"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains("init accepts at most one path"));
+}
+
+#[test]
+fn init_requires_a_path_when_stdin_is_not_a_terminal() {
+    let fixture = Fixture::new();
+    let output = fixture.run_without_path(&["init"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output
+        .stderr
+        .contains("init requires a path when stdin is not a terminal"));
+}
+
+// ---- add ----
+
+#[test]
+fn add_creates_a_document_through_the_editor() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output = fixture.run_editing(&[
+        "add",
+        "--kind",
+        "principle",
+        "--domain",
+        "rust",
+        "Deep Modules",
+    ]);
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.contains("Created"));
+
+    let path = fixture.wiki.join("principles/rust/deep-modules.md");
+    assert!(path.is_file());
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("summary: Written by the test editor"));
+
+    // The pending transaction marker is cleaned up once the document commits.
+    assert!(!fixture
+        .wiki
+        .join("principles/rust/.deep-modules.lore-pending")
+        .exists());
+
+    let list = fixture.run(&["list"]);
+    assert!(list.stdout.contains("deep-modules\tprinciple\trust"));
+}
+
+#[test]
+fn add_accepts_short_flags_and_a_text_format() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output = fixture.run_editing(&[
+        "add",
+        "-k",
+        "recipe",
+        "-d",
+        "ops",
+        "-f",
+        "txt",
+        "Release Checklist",
+    ]);
+    assert!(output.success(), "{}", output.stderr);
+    assert!(fixture
+        .wiki
+        .join("recipes/ops/release-checklist.txt")
+        .is_file());
+    assert!(fixture
+        .wiki
+        .join("recipes/ops/.release-checklist.lore.toml")
+        .is_file());
+}
+
+#[test]
+fn add_reports_missing_and_malformed_arguments() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let cases: [(&[&str], &str); 6] = [
+        (&["add", "--domain", "rust", "Title"], "add requires --kind"),
+        (
+            &["add", "--kind", "principle", "Title"],
+            "add requires --domain",
+        ),
+        (
+            &["add", "--kind", "principle", "--domain", "rust"],
+            "add requires a title",
+        ),
+        (&["add", "--kind"], "--kind requires a value"),
+        (
+            &["add", "--kind", "wrong", "--domain", "rust", "T"],
+            "kind must be `principle` or `recipe`",
+        ),
+        (
+            &[
+                "add",
+                "--kind",
+                "principle",
+                "--domain",
+                "rust",
+                "--nope",
+                "T",
+            ],
+            "unknown add option `--nope`",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        let output = fixture.run(arguments);
+        assert_eq!(output.code, Some(1), "{arguments:?} should have failed");
+        assert!(
+            output.stderr.contains(expected),
+            "{arguments:?} stderr was {:?}, expected {expected:?}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn add_preserves_the_draft_when_the_editor_leaves_it_invalid() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    // `true` exits cleanly without filling in the required summary.
+    let output = fixture.run_with_editor(
+        "true",
+        &["add", "-k", "principle", "-d", "rust", "Unfinished"],
+    );
+
+    assert_eq!(output.code, Some(1));
+    assert!(
+        output.stderr.contains("draft preserved in"),
+        "{}",
+        output.stderr
+    );
+    assert!(!fixture.wiki.join("principles/rust/unfinished.md").exists());
+    assert_eq!(fixture.drafts().len(), 1);
+}
+
+#[test]
+fn a_failing_editor_is_reported() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output =
+        fixture.run_with_editor("false", &["add", "-k", "principle", "-d", "rust", "Doomed"]);
+    assert_eq!(output.code, Some(1));
+    assert!(
+        output.stderr.contains("editor exited with status"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn an_unlaunchable_editor_is_reported() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output = fixture.run_with_editor(
+        "/nonexistent/editor",
+        &["add", "-k", "principle", "-d", "rust", "Doomed"],
+    );
+    assert_eq!(output.code, Some(1));
+    assert!(
+        output.stderr.contains("could not run editor"),
+        "{}",
+        output.stderr
+    );
+}
+
+// ---- retrieval ----
+
+#[test]
+fn show_prints_metadata_and_body() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document(
+        "principles",
+        "rust",
+        "typed-errors",
+        "Model failures explicitly.",
+    );
+
+    let output = fixture.run(&["show", "typed-errors"]);
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.contains("slug: typed-errors"));
+    assert!(output
+        .stdout
+        .contains("path: principles/rust/typed-errors.md"));
+    assert!(output.stdout.contains("Model failures explicitly."));
+}
+
+#[test]
+fn show_rejects_an_unknown_slug() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output = fixture.run(&["show", "absent"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains("no document has slug `absent`"));
+}
+
+#[test]
+fn context_prints_ranked_excerpts() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document(
+        "principles",
+        "rust",
+        "typed-errors",
+        "Use Result everywhere.",
+    );
+    fixture.write_document("recipes", "testing", "boundaries", "Test at the seams.");
+
+    let output = fixture.run(&["context", "typed errors"]);
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.starts_with("## typed-errors"));
+    assert!(output.stdout.contains("score:"));
+}
+
+#[test]
+fn context_exits_zero_when_nothing_matches_but_search_does_not() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document(
+        "principles",
+        "rust",
+        "typed-errors",
+        "Use Result everywhere.",
+    );
+
+    // `context` is agent-facing: no relevant guidance is an answer, not a failure.
+    let context = fixture.run(&["context", "zzzzznomatch"]);
+    assert!(
+        context.success(),
+        "context should exit 0: {}",
+        context.stderr
+    );
+    assert!(context.stdout.is_empty());
+    assert!(context.stderr.contains("no documents match"));
+
+    // `search` keeps grep-like semantics.
+    let search = fixture.run(&["search", "zzzzznomatch"]);
+    assert_eq!(search.code, Some(1));
+    assert!(search.stderr.contains("no documents match"));
+}
+
+#[test]
+fn a_bare_query_falls_through_to_search() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document(
+        "principles",
+        "rust",
+        "typed-errors",
+        "Use Result everywhere.",
+    );
+
+    let output = fixture.run(&["typed", "errors"]);
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.contains("## typed-errors"));
+}
+
+#[test]
+fn list_and_check_report_every_document() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document("principles", "rust", "typed-errors", "Body.");
+    fixture.write_document("recipes", "testing", "boundaries", "Body.");
+
+    let list = fixture.run(&["ls"]);
+    assert!(list.success(), "{}", list.stderr);
+    assert_eq!(list.stdout.lines().count(), 2);
+
+    let check = fixture.run(&["check"]);
+    assert!(check.success(), "{}", check.stderr);
+    assert!(check.stdout.contains("Valid: 2 document(s)"));
+}
+
+// ---- degradation on a broken document ----
+
+#[test]
+fn one_broken_document_does_not_hide_the_others() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document(
+        "principles",
+        "rust",
+        "typed-errors",
+        "Use Result everywhere.",
+    );
+    fs::write(
+        fixture.wiki.join("principles/rust/broken.md"),
+        "no frontmatter at all\n",
+    )
+    .unwrap();
+
+    // Retrieval still works, and names the file it skipped.
+    for arguments in [
+        vec!["list"],
+        vec!["context", "typed"],
+        vec!["show", "typed-errors"],
+    ] {
+        let output = fixture.run(&arguments);
+        assert!(output.success(), "{arguments:?} failed: {}", output.stderr);
+        assert!(
+            output.stderr.contains("warning:") && output.stderr.contains("broken.md"),
+            "{arguments:?} should warn about broken.md, got {:?}",
+            output.stderr
+        );
+    }
+
+    // `check` stays strict.
+    let check = fixture.run(&["check"]);
+    assert_eq!(check.code, Some(1));
+    assert!(check.stderr.contains("broken.md"));
+}
+
+// ---- removal ----
+
+#[test]
+fn remove_deletes_an_unreferenced_document() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let path = fixture.write_document("principles", "rust", "typed-errors", "Body.");
+
+    let output = fixture.run(&["rm", "typed-errors"]);
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.contains("Removed"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn remove_refuses_a_document_that_is_still_linked() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let target = fixture.write_document("principles", "rust", "typed-errors", "Body.");
+    fixture.write_document("recipes", "testing", "boundaries", "See [[typed-errors]].");
+
+    let output = fixture.run(&["remove", "typed-errors"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains("linked from boundaries"));
+    assert!(target.exists());
+}
+
+#[test]
+fn remove_requires_a_slug() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output = fixture.run(&["remove"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains("remove requires a slug"));
+}
+
+// ---- edit ----
+
+#[test]
+fn edit_applies_changes_and_revalidates() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let path = fixture.write_document("principles", "rust", "typed-errors", "Body.");
+
+    let appender = fixture.appender.clone();
+    let output = fixture.run_with_editor(appender.to_str().unwrap(), &["edit", "typed-errors"]);
+
+    assert!(output.success(), "{}", output.stderr);
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("Appended by the test editor."));
+}
+
+/// Documents a real limitation rather than an intended design: `edit` resolves the
+/// slug through the strict path, so it refuses to open exactly when a document has
+/// become invalid and most needs repairing. Change this test if that is ever fixed.
+#[test]
+fn edit_currently_refuses_a_document_that_is_invalid() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let path = fixture.write_document("principles", "rust", "typed-errors", "Body.");
+    let blanked = fs::read_to_string(&path)
+        .unwrap()
+        .replace("summary: Summary for typed-errors", "summary: ''");
+    fs::write(&path, blanked).unwrap();
+
+    let output = fixture.run_editing(&["edit", "typed-errors"]);
+
+    assert_eq!(output.code, Some(1));
+    assert!(
+        output.stderr.contains("has an empty `summary`"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn wiki_paths_are_reported_relative_to_the_root() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document("principles", "rust", "typed-errors", "Body.");
+
+    let output = fixture.run(&["list"]);
+    assert!(output.success(), "{}", output.stderr);
+    let path_column = output
+        .stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split('\t')
+        .nth(3)
+        .unwrap();
+    assert_eq!(path_column, "principles/rust/typed-errors.md");
+    assert!(!Path::new(path_column).is_absolute());
+}

@@ -2,15 +2,16 @@
 name = "lore"
 version = "0.1.0"
 edition = "2021"
+# std file locking (File::lock / try_lock) was stabilised in 1.89
+rust-version = "1.89"
 description = "A local, LLM-friendly personal knowledge wiki"
 license = "MIT"
 repository = "https://github.com/0xrohan10/lore"
 
 [dependencies]
 crossterm = "0.29"
-fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"
 shell-words = "1"
 thiserror = "2"
 toml = "0.8"

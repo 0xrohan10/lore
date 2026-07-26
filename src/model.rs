@@ -1,8 +1,7 @@
 use crate::error::{Error, Field, Result, ValidationError};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -148,7 +147,7 @@ impl Document {
             path: relative.to_string_lossy().into_owned(),
         };
         let frontmatter =
-            serde_yaml::to_string(&metadata).expect("serializing document metadata cannot fail");
+            serde_yaml_ng::to_string(&metadata).expect("serializing document metadata cannot fail");
         format!("---\n{frontmatter}---\n{}", self.content)
     }
 }
@@ -174,7 +173,7 @@ pub struct WikiLock {
 
 impl Drop for WikiLock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -258,25 +257,28 @@ impl Wiki {
             .map_err(Error::io("open wiki lock", &path))?;
 
         let attempt = if exclusive {
-            FileExt::try_lock_exclusive(&file)
+            file.try_lock()
         } else {
-            FileExt::try_lock_shared(&file)
+            file.try_lock_shared()
         };
         match attempt {
             Ok(()) => return Ok(WikiLock { file }),
-            Err(err) if is_lock_contention(&err) => {}
-            Err(err) => return Err(Error::io("lock wiki", &self.root)(err)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(err)) => return Err(Error::io("lock wiki", &self.root)(err)),
         }
+
         crate::print_stderr_line(&format!(
             "waiting for another lore process to finish with {}",
             self.root.display()
         ));
+
         if exclusive {
-            FileExt::lock_exclusive(&file)
+            file.lock()
         } else {
-            FileExt::lock_shared(&file)
+            file.lock_shared()
         }
         .map_err(Error::io("lock wiki", &self.root))?;
+
         Ok(WikiLock { file })
     }
 
@@ -723,11 +725,6 @@ impl Wiki {
     }
 }
 
-fn is_lock_contention(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-}
-
 fn collect_documents(directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
     if !directory.exists() {
         return Ok(());
@@ -767,7 +764,7 @@ fn parse_markdown(path: &Path, raw: &str) -> Result<(Metadata, String)> {
             })?;
 
     let metadata =
-        serde_yaml::from_str(frontmatter).map_err(|source| Error::InvalidFrontmatter {
+        serde_yaml_ng::from_str(frontmatter).map_err(|source| Error::InvalidFrontmatter {
             path: path.to_path_buf(),
             source,
         })?;
@@ -778,7 +775,7 @@ fn parse_markdown(path: &Path, raw: &str) -> Result<(Metadata, String)> {
 fn write_template(path: &Path, format: Format, metadata: &Metadata) -> Result<String> {
     let content = match format {
         Format::Markdown => {
-            let frontmatter = serde_yaml::to_string(metadata)?;
+            let frontmatter = serde_yaml_ng::to_string(metadata)?;
             format!("---\n{frontmatter}---\n\n# {}\n\n", metadata.title)
         }
         Format::Text | Format::Html => {

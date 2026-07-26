@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ "**" ]
+  schedule:
+    # New advisories land against unchanged code, so re-audit weekly.
+    - cron: '0 6 * * 1'
 
 jobs:
   rust-tests:
@@ -26,3 +29,21 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      # Fails on vulnerabilities. Unmaintained and unsound notices are reported
+      # but do not fail the build, since a stale transitive crate is often not
+      # something this repository can act on.
+      - name: Audit dependencies
+        run: cargo audit
