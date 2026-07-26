@@ -198,6 +198,20 @@ fn unknown_options_are_rejected() {
     assert!(output.stderr.contains("unknown option `--bogus`"));
 }
 
+/// A usage error should not be reported as a missing wiki, which is what the user
+/// hits when they mistype a flag before ever running `lore init`.
+#[test]
+fn unknown_options_are_rejected_before_the_wiki_is_needed() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["--bogus"]);
+    assert_eq!(output.code, Some(1));
+    assert!(
+        output.stderr.contains("unknown option `--bogus`"),
+        "{}",
+        output.stderr
+    );
+}
+
 #[test]
 fn commands_refuse_an_uninitialized_wiki() {
     let fixture = Fixture::new();
@@ -604,11 +618,10 @@ fn edit_applies_changes_and_revalidates() {
         .contains("Appended by the test editor."));
 }
 
-/// Documents a real limitation rather than an intended design: `edit` resolves the
-/// slug through the strict path, so it refuses to open exactly when a document has
-/// become invalid and most needs repairing. Change this test if that is ever fixed.
+/// `edit` has to open a document precisely when it has become invalid, since that is
+/// when it needs repairing.
 #[test]
-fn edit_currently_refuses_a_document_that_is_invalid() {
+fn edit_repairs_a_document_that_is_invalid() {
     let fixture = Fixture::new();
     fixture.init();
     let path = fixture.write_document("principles", "rust", "typed-errors", "Body.");
@@ -619,12 +632,53 @@ fn edit_currently_refuses_a_document_that_is_invalid() {
 
     let output = fixture.run_editing(&["edit", "typed-errors"]);
 
+    assert!(output.success(), "{}", output.stderr);
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("summary: Written by the test editor"));
+    assert!(fixture.run(&["check"]).success());
+}
+
+/// A broken file elsewhere in the wiki must not trap the editor loop, or `edit` could
+/// never be used to work through more than one problem.
+#[test]
+fn edit_succeeds_despite_an_unrelated_broken_document() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let path = fixture.write_document("principles", "rust", "typed-errors", "Body.");
+    fs::write(
+        fixture.wiki.join("principles/rust/broken.md"),
+        "no frontmatter at all\n",
+    )
+    .unwrap();
+
+    let appender = fixture.appender.clone();
+    let output = fixture.run_with_editor(appender.to_str().unwrap(), &["edit", "typed-errors"]);
+
+    assert!(output.success(), "{}", output.stderr);
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("Appended by the test editor."));
+    assert!(output.stderr.contains("broken.md"), "{}", output.stderr);
+}
+
+/// A document too damaged to parse has no readable slug, so it cannot be reached by
+/// slug at all and has to be repaired by hand.
+#[test]
+fn edit_cannot_reach_a_document_that_does_not_parse() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fs::create_dir_all(fixture.wiki.join("principles/rust")).unwrap();
+    fs::write(
+        fixture.wiki.join("principles/rust/broken.md"),
+        "no frontmatter at all\n",
+    )
+    .unwrap();
+
+    let output = fixture.run_editing(&["edit", "broken"]);
+
     assert_eq!(output.code, Some(1));
-    assert!(
-        output.stderr.contains("has an empty `summary`"),
-        "{}",
-        output.stderr
-    );
+    assert!(output.stderr.contains("no document has slug `broken`"));
 }
 
 #[test]

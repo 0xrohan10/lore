@@ -316,9 +316,13 @@ impl Wiki {
         let mut documents = Vec::with_capacity(paths.len());
         let mut failures = Vec::new();
         for path in paths {
+            let reported = path.clone();
             match self.read_document(path) {
                 Ok(document) => documents.push(document),
-                Err(error) => failures.push(ValidationError::Unreadable(error)),
+                Err(source) => failures.push(ValidationError::Unreadable {
+                    path: reported,
+                    source,
+                }),
             }
         }
 
@@ -415,6 +419,28 @@ impl Wiki {
         Ok((document, warnings))
     }
 
+    /// Looks a document up among everything that parsed, without requiring it — or the
+    /// rest of the wiki — to validate. `edit` uses this so a document can still be
+    /// opened precisely when it has become invalid and most needs repairing. A document
+    /// too broken to parse has no readable slug and cannot be found this way.
+    pub fn find_parsed(&self, slug: &str) -> Result<(Document, Vec<ValidationError>)> {
+        let (documents, diagnostics) = self.load()?;
+        let mut matches = documents
+            .into_iter()
+            .filter(|document| document.metadata.slug == slug);
+
+        let document = matches.next().ok_or_else(|| Error::UnknownSlug {
+            slug: slug.to_owned(),
+        })?;
+        if matches.next().is_some() {
+            return Err(Error::AmbiguousSlug {
+                slug: slug.to_owned(),
+            });
+        }
+
+        Ok((document, diagnostics))
+    }
+
     pub fn create_template(
         &self,
         title: &str,
@@ -504,8 +530,8 @@ impl Wiki {
             if let Some(previous) = slugs.insert(&document.metadata.slug, &document.path) {
                 errors.push(ValidationError::DuplicateSlug {
                     slug: document.metadata.slug.clone(),
-                    first: previous.to_path_buf(),
-                    second: document.path.clone(),
+                    path: document.path.clone(),
+                    previous: previous.to_path_buf(),
                 });
             }
         }
@@ -1607,7 +1633,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["deep-modules"]
         );
-        assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("broken.md"))));
+        assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable { path, source: Error::MissingFrontmatter { .. } } if path.ends_with("broken.md"))));
         assert!(wiki.validate().is_err());
         fs::remove_dir_all(wiki.root()).unwrap();
     }
@@ -1624,8 +1650,8 @@ mod tests {
         }
 
         let errors = wiki.validate().unwrap_err();
-        assert!(errors.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("first.md"))));
-        assert!(errors.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("second.md"))));
+        assert!(errors.iter().any(|error| matches!(error, ValidationError::Unreadable { path, source: Error::MissingFrontmatter { .. } } if path.ends_with("first.md"))));
+        assert!(errors.iter().any(|error| matches!(error, ValidationError::Unreadable { path, source: Error::MissingFrontmatter { .. } } if path.ends_with("second.md"))));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
 
@@ -1642,7 +1668,7 @@ mod tests {
         assert!(wiki.find("typed-errors").is_err());
         let (document, warnings) = wiki.find_readable("typed-errors").unwrap();
         assert_eq!(document.metadata.slug, "typed-errors");
-        assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("broken.md"))));
+        assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable { path, source: Error::MissingFrontmatter { .. } } if path.ends_with("broken.md"))));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
 
@@ -2061,7 +2087,7 @@ mod tests {
         assert!(matches!(
             error,
             Error::Invalid(ref errors)
-                if matches!(errors.as_slice(), [ValidationError::Unreadable(Error::DocumentTooLarge { .. })])
+                if matches!(errors.as_slice(), [ValidationError::Unreadable { source: Error::DocumentTooLarge { .. }, .. }])
         ));
         fs::remove_dir_all(wiki.root()).unwrap();
     }

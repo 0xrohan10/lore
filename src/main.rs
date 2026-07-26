@@ -42,6 +42,11 @@ fn run(arguments: Vec<String>) -> Result<()> {
     if command == "init" {
         return init_command(&arguments[1..]);
     }
+    if command.starts_with('-') {
+        return Err(Error::UnknownOption {
+            option: command.to_owned(),
+        });
+    }
 
     let wiki = open_wiki()?;
 
@@ -54,9 +59,6 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "remove" | "rm" => remove_command(&wiki, required(&arguments, 1, "remove")?),
         "list" | "ls" => list_command(&wiki),
         "check" => check_command(&wiki),
-        _ if command.starts_with('-') => Err(Error::UnknownOption {
-            option: command.to_owned(),
-        }),
         _ => search_command(&wiki, &arguments.join(" "), true),
     }
 }
@@ -216,7 +218,9 @@ fn show_command(wiki: &Wiki, slug: &str) -> Result<()> {
 
 fn edit_command(wiki: &Wiki, slug: &str) -> Result<()> {
     let _lock = wiki.lock_exclusive()?;
-    let document = wiki.find(slug)?;
+    let (document, diagnostics) = wiki.find_parsed(slug)?;
+    report_warnings(&diagnostics);
+
     edit_until_valid(wiki, &document, false)
 }
 
@@ -278,20 +282,18 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
             return Err(editor_error);
         }
 
-        match wiki.validate() {
-            Ok(documents) => {
-                if documents
-                    .iter()
-                    .any(|candidate| candidate.path == document.path)
-                {
-                    if new_document {
-                        if let Some(warning) = wiki.commit(document)? {
-                            print_stderr_line(&format!("warning: {warning}"));
-                        }
-                    }
-                    return Ok(());
-                }
+        // Only the document being edited has to end up valid. Problems in other
+        // documents are reported but must not trap the user in this loop, or a single
+        // unrelated broken file would make `edit` impossible to finish.
+        let (mine, theirs): (Vec<_>, Vec<_>) = match wiki.validate() {
+            Ok(_) => (Vec::new(), Vec::new()),
+            Err(errors) => errors
+                .into_iter()
+                .partition(|error| error.concerns(&document.path)),
+        };
 
+        if mine.is_empty() {
+            if !document.path.is_file() {
                 let moved = Error::EditorMovedDocument {
                     path: document.path.clone(),
                 };
@@ -301,54 +303,62 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
                     moved
                 });
             }
-            Err(errors) => {
-                print_stderr_line("Document validation failed:");
-                for message in errors {
-                    print_stderr_line(&format!("  - {message}"));
-                }
 
-                if !io::stdin().is_terminal() {
-                    if new_document {
-                        return Err(preserve_draft(wiki, document, Error::DocumentInvalid));
-                    }
-                    return Err(Error::DocumentInvalid);
-                }
-
-                print_stderr(&format!(
-                    "Press Enter to edit again, or type q to {}: ",
-                    if new_document {
-                        "discard the draft"
-                    } else {
-                        "stop"
-                    }
-                ));
-
-                if let Err(err) = io::stderr().flush() {
-                    let failure = Error::ValidationPromptWrite(err);
-                    return Err(if new_document {
-                        preserve_draft(wiki, document, failure)
-                    } else {
-                        failure
-                    });
-                }
-
-                let mut response = String::new();
-                if let Err(err) = io::stdin().read_line(&mut response) {
-                    let failure = Error::ValidationPromptRead(err);
-                    return Err(if new_document {
-                        preserve_draft(wiki, document, failure)
-                    } else {
-                        failure
-                    });
-                }
-
-                if response.trim().eq_ignore_ascii_case("q") {
-                    if new_document {
-                        wiki.discard(document)?;
-                    }
-                    return Err(Error::DocumentInvalid);
+            report_warnings(&theirs);
+            if new_document {
+                if let Some(warning) = wiki.commit(document)? {
+                    print_stderr_line(&format!("warning: {warning}"));
                 }
             }
+
+            return Ok(());
+        }
+
+        print_stderr_line("Document validation failed:");
+        for message in &mine {
+            print_stderr_line(&format!("  - {message}"));
+        }
+
+        if !io::stdin().is_terminal() {
+            if new_document {
+                return Err(preserve_draft(wiki, document, Error::DocumentInvalid));
+            }
+            return Err(Error::DocumentInvalid);
+        }
+
+        print_stderr(&format!(
+            "Press Enter to edit again, or type q to {}: ",
+            if new_document {
+                "discard the draft"
+            } else {
+                "stop"
+            }
+        ));
+
+        if let Err(err) = io::stderr().flush() {
+            let failure = Error::ValidationPromptWrite(err);
+            return Err(if new_document {
+                preserve_draft(wiki, document, failure)
+            } else {
+                failure
+            });
+        }
+
+        let mut response = String::new();
+        if let Err(err) = io::stdin().read_line(&mut response) {
+            let failure = Error::ValidationPromptRead(err);
+            return Err(if new_document {
+                preserve_draft(wiki, document, failure)
+            } else {
+                failure
+            });
+        }
+
+        if response.trim().eq_ignore_ascii_case("q") {
+            if new_document {
+                wiki.discard(document)?;
+            }
+            return Err(Error::DocumentInvalid);
         }
     }
 }

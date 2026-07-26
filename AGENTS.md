@@ -28,7 +28,9 @@
 - Keep document paths derived from validated `kind`, `domain`, and globally unique `slug` metadata.
 - Require the wiki marker on normal commands; only `init` may create a wiki root.
 - Hold a shared lock for reads and an exclusive lock across validation plus mutation. Do not hold a lock while the interactive picker is open; take the exclusive lock only once a document is selected.
-- Keep retrieval (`search`, `context`, `show`, `list`) tolerant of individual bad documents and keep `check` plus every mutating command strict.
+- Keep retrieval (`search`, `context`, `show`, `list`) tolerant of individual bad documents and keep `check` strict.
+- Scope `edit` to the document being edited: resolve its slug through `find_parsed` so an invalid document can still be opened, and require only diagnostics that `ValidationError::concerns` attributes to it before finishing. A broken file elsewhere must warn, not block.
+- Report usage errors before opening the wiki, so a mistyped flag never surfaces as a missing wiki.
 - Treat Markdown frontmatter and text/HTML sidecars as one logical metadata schema.
 - Rebuild search state from disk; do not add a persistent index without a concrete performance need.
 - Keep `context` output bounded and stable for LLM callers.

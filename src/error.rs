@@ -5,7 +5,7 @@
 //! short-circuiting, so `check` can list every problem at once.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use thiserror::Error as ThisError;
 
@@ -328,8 +328,15 @@ impl Error {
 /// file cannot hide the rest of the wiki.
 #[derive(Debug, ThisError)]
 pub enum ValidationError {
+    /// The wiki could not be read at all, so no per-document diagnosis is possible.
     #[error("{0}")]
-    Unreadable(#[from] Error),
+    Wiki(#[from] Error),
+    #[error("{source}")]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: Error,
+    },
     #[error("{} has an empty `{field}`", path.display())]
     EmptyField { path: PathBuf, field: Field },
     #[error("{} has `{field}` longer than {max} characters", path.display())]
@@ -354,12 +361,44 @@ pub enum ValidationError {
     InvalidDomain { path: PathBuf, domain: String },
     #[error("{} does not match its metadata; expected {}", path.display(), expected.display())]
     PathMismatch { path: PathBuf, expected: PathBuf },
-    #[error("duplicate slug `{slug}` in {} and {}", first.display(), second.display())]
+    #[error("duplicate slug `{slug}` in {} and {}", previous.display(), path.display())]
     DuplicateSlug {
         slug: String,
-        first: PathBuf,
-        second: PathBuf,
+        path: PathBuf,
+        previous: PathBuf,
     },
     #[error("{} links to unknown slug `[[{slug}]]`", path.display())]
     UnknownLink { path: PathBuf, slug: String },
+}
+
+impl ValidationError {
+    /// The document this diagnostic is about, or `None` for a wiki-wide failure.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Wiki(_) => None,
+            Self::Unreadable { path, .. }
+            | Self::EmptyField { path, .. }
+            | Self::FieldTooLong { path, .. }
+            | Self::ControlCharacters { path, .. }
+            | Self::TooManyTags { path, .. }
+            | Self::EmptyTag { path }
+            | Self::TagTooLong { path, .. }
+            | Self::TagControlCharacters { path }
+            | Self::InvalidSlug { path, .. }
+            | Self::InvalidDomain { path, .. }
+            | Self::PathMismatch { path, .. }
+            | Self::DuplicateSlug { path, .. }
+            | Self::UnknownLink { path, .. } => Some(path),
+        }
+    }
+
+    /// Whether `target` has to be changed to clear this diagnostic. A duplicate slug
+    /// implicates both documents, and a wiki-wide failure implicates every document.
+    pub fn concerns(&self, target: &Path) -> bool {
+        match self {
+            Self::Wiki(_) => true,
+            Self::DuplicateSlug { path, previous, .. } => path == target || previous == target,
+            other => other.path() == Some(target),
+        }
+    }
 }
