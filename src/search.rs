@@ -160,13 +160,24 @@ fn excerpt(document: &Document, terms: &[String], max_chars: usize) -> String {
         .filter(|line| !line.is_empty() && *line != "---")
         .collect();
 
+    // Centre on the line covering the most distinct query terms, using the same
+    // word-start rule as scoring. Taking the first line containing any term let one
+    // filler word pin every excerpt to the top of the document, and ranking by total
+    // occurrences instead of coverage let three copies of `a` outweigh an exact phrase.
     let best = lines
         .iter()
-        .position(|line| {
+        .enumerate()
+        .map(|(index, line)| {
             let lower = line.to_lowercase();
-            terms.iter().any(|term| lower.contains(term))
+            let counts = terms.iter().map(|term| occurrences(&lower, term));
+            let (covered, total) = counts.fold((0, 0), |(covered, total), count| {
+                (covered + usize::from(count > 0), total + count)
+            });
+            (index, covered, total)
         })
-        .unwrap_or(0);
+        .filter(|&(_, covered, _)| covered > 0)
+        .max_by_key(|&(index, covered, total)| (covered, total, std::cmp::Reverse(index)))
+        .map_or(0, |(index, _, _)| index);
 
     let start = best.saturating_sub(1);
     let selected = lines
@@ -370,6 +381,23 @@ mod tests {
         // `should`, `I` and `a` must not bury `dependency`, which appears in one document.
         let hits = search(&documents, "should I add a dependency", 5);
         assert_eq!(hits[0].document.metadata.title, "Std Before Crates");
+    }
+
+    #[test]
+    fn excerpts_centre_on_the_densest_line_not_the_first_filler_match() {
+        let content = "A general opening paragraph.\n\
+                       Something unrelated in the middle.\n\
+                       Run cargo audit on a schedule because advisories land later.\n\
+                       A closing note.";
+        let documents = [document("Dependencies", "Policy", &["rust"], content)];
+
+        // The filler `a` must not pin the excerpt to the opening line.
+        let hits = search(&documents, "a cargo audit", 5);
+        assert!(
+            hits[0].excerpt.contains("Run cargo audit on a schedule"),
+            "excerpt was {:?}",
+            hits[0].excerpt
+        );
     }
 
     #[test]
