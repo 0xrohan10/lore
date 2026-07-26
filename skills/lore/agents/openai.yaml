@@ -1,0 +1,5 @@
+interface:
+  display_name: "Lore"
+  short_description: "Retrieve personal engineering standards"
+policy:
+  allow_implicit_invocation: true

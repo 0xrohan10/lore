@@ -1,0 +1,128 @@
+use crate::model::Document;
+use crate::search;
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::style::{Attribute, Print, SetAttribute};
+use crossterm::terminal::{
+    self, disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen,
+};
+use std::io::{self, Write};
+
+pub fn pick(documents: &[Document], initial_query: &str) -> Result<Option<String>, String> {
+    let _terminal = Terminal::enter()?;
+    let mut query = initial_query.to_owned();
+    let mut selected = 0usize;
+    loop {
+        let height = terminal::size().map(|(_, height)| height).unwrap_or(24);
+        let limit = height.saturating_sub(6).max(1) as usize;
+        let hits = search::search(documents, &query, limit);
+        selected = selected.min(hits.len().saturating_sub(1));
+        render(&query, &hits, selected)?;
+        let Event::Key(key) = event::read().map_err(error)? else {
+            continue;
+        };
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => return Ok(None),
+                KeyCode::Char('n') | KeyCode::Char('j') => {
+                    selected = (selected + 1).min(hits.len().saturating_sub(1));
+                }
+                KeyCode::Char('p') | KeyCode::Char('k') => {
+                    selected = selected.saturating_sub(1);
+                }
+                KeyCode::Char('u') => {
+                    query.clear();
+                    selected = 0;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Enter => {
+                return Ok(hits
+                    .get(selected)
+                    .map(|hit| hit.document.metadata.slug.clone()));
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Down => {
+                selected = (selected + 1).min(hits.len().saturating_sub(1));
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                selected = 0;
+            }
+            KeyCode::Char(character) => {
+                query.push(character);
+                selected = 0;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render(query: &str, hits: &[search::SearchHit<'_>], selected: usize) -> Result<(), String> {
+    let mut output = io::stdout();
+    execute!(
+        output,
+        MoveTo(0, 0),
+        Clear(ClearType::All),
+        SetAttribute(Attribute::Bold),
+        Print("Lore"),
+        SetAttribute(Attribute::Reset),
+        Print(format!(
+            "\nSearch: {}\n\n",
+            crate::escape_terminal_controls(query)
+        ))
+    )
+    .map_err(error)?;
+    if hits.is_empty() {
+        execute!(output, Print("  No matching documents\n")).map_err(error)?;
+    }
+    for (index, hit) in hits.iter().enumerate() {
+        let marker = if index == selected { "→" } else { " " };
+        if index == selected {
+            execute!(output, SetAttribute(Attribute::Reverse)).map_err(error)?;
+        }
+        execute!(
+            output,
+            Print(format!(
+                "{marker} {}  [{}/{}]\n",
+                hit.document.metadata.title,
+                hit.document.metadata.kind,
+                hit.document.metadata.domain
+            )),
+            SetAttribute(Attribute::Reset)
+        )
+        .map_err(error)?;
+    }
+    execute!(output, Print("\n↑↓ navigate  Enter open  Esc cancel")).map_err(error)?;
+    output.flush().map_err(error)
+}
+
+struct Terminal;
+
+impl Terminal {
+    fn enter() -> Result<Self, String> {
+        enable_raw_mode().map_err(error)?;
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, Hide) {
+            let _ = disable_raw_mode();
+            return Err(err.to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+fn error(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}

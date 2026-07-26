@@ -1,0 +1,20 @@
+[package]
+name = "lore"
+version = "0.1.0"
+edition = "2021"
+description = "A local, LLM-friendly personal knowledge wiki"
+license = "MIT"
+repository = "https://github.com/0xrohan10/lore"
+
+[dependencies]
+crossterm = "0.29"
+fs2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+shell-words = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+
+[[bin]]
+name = "lore"
+path = "src/main.rs"

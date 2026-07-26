@@ -1,0 +1,330 @@
+use crate::model::Document;
+use std::borrow::Cow;
+
+pub struct SearchHit<'a> {
+    pub document: &'a Document,
+    pub score: f64,
+    pub excerpt: String,
+}
+
+pub fn search<'a>(documents: &'a [Document], query: &str, limit: usize) -> Vec<SearchHit<'a>> {
+    let terms: Vec<_> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let mut hits: Vec<_> = documents
+        .iter()
+        .filter_map(|document| {
+            let score = score(document, query, &terms);
+            (terms.is_empty() || score > 0.0).then(|| SearchHit {
+                document,
+                score,
+                excerpt: excerpt(document, &terms, 640),
+            })
+        })
+        .collect();
+    hits.sort_by(|left, right| {
+        right.score.total_cmp(&left.score).then_with(|| {
+            left.document
+                .metadata
+                .title
+                .cmp(&right.document.metadata.title)
+                .then_with(|| {
+                    left.document
+                        .metadata
+                        .slug
+                        .cmp(&right.document.metadata.slug)
+                })
+                .then_with(|| left.document.path.cmp(&right.document.path))
+        })
+    });
+    hits.truncate(limit);
+    hits
+}
+
+fn score(document: &Document, query: &str, terms: &[String]) -> f64 {
+    if terms.is_empty() {
+        return 1.0;
+    }
+    let title = document.metadata.title.to_lowercase();
+    let slug = document.metadata.slug.to_lowercase();
+    let summary = document.metadata.summary.to_lowercase();
+    let tags = document.metadata.tags.join(" ").to_lowercase();
+    let content = searchable_content(document);
+    let query = query.to_lowercase();
+    let mut score = 0.0;
+
+    if title == query || slug == query {
+        score += 100.0;
+    }
+    score += fuzzy_score(&title, &query).unwrap_or(0.0) * 8.0;
+    score += fuzzy_score(&slug, &query).unwrap_or(0.0) * 7.0;
+    for term in terms {
+        score += occurrences(&title, term) as f64 * 12.0;
+        score += occurrences(&slug, term) as f64 * 10.0;
+        score += occurrences(&tags, term) as f64 * 8.0;
+        score += occurrences(&summary, term) as f64 * 5.0;
+        score += occurrences(&content, term).min(8) as f64;
+    }
+    score
+}
+
+fn searchable_content(document: &Document) -> String {
+    if document
+        .path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
+    {
+        strip_html(&document.content).to_lowercase()
+    } else {
+        document.content.to_lowercase()
+    }
+}
+
+fn occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        0
+    } else {
+        haystack.match_indices(needle).count()
+    }
+}
+
+fn fuzzy_score(text: &str, query: &str) -> Option<f64> {
+    if query.is_empty() {
+        return Some(1.0);
+    }
+    let mut characters = text.char_indices();
+    let mut last = None;
+    let mut score = 0.0;
+    for needle in query.chars().filter(|character| !character.is_whitespace()) {
+        let (index, _) = characters.find(|(_, candidate)| *candidate == needle)?;
+        score += 1.0;
+        if let Some(previous) = last {
+            let gap = index - previous;
+            score += 2.0 / (gap as f64 + 1.0).sqrt();
+        }
+        last = Some(index);
+    }
+    Some(score / text.chars().count().max(1) as f64)
+}
+
+fn excerpt(document: &Document, terms: &[String], max_chars: usize) -> String {
+    let visible = if document
+        .path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("html"))
+    {
+        Cow::Owned(strip_html(&document.content))
+    } else {
+        Cow::Borrowed(document.content.as_str())
+    };
+    let lines: Vec<_> = visible
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "---")
+        .collect();
+    let best = lines
+        .iter()
+        .position(|line| {
+            let lower = line.to_lowercase();
+            terms.iter().any(|term| lower.contains(term))
+        })
+        .unwrap_or(0);
+    let start = best.saturating_sub(1);
+    let selected = lines
+        .iter()
+        .skip(start)
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let summary = document.metadata.summary.trim();
+    let combined = if summary.is_empty() || selected.contains(summary) {
+        selected
+    } else if selected.is_empty() {
+        summary.to_owned()
+    } else {
+        format!("{summary}\n{selected}")
+    };
+    truncate(&combined, max_chars)
+}
+
+fn strip_html(value: &str) -> String {
+    let mut output = String::new();
+    let mut remaining = value;
+    while let Some(start) = remaining.find('<') {
+        output.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        if remaining.starts_with("<!--") {
+            remaining = remaining
+                .find("-->")
+                .map(|end| &remaining[end + 3..])
+                .unwrap_or("");
+            output.push(' ');
+            continue;
+        }
+        let Some(end) = find_tag_end(remaining) else {
+            output.push_str(remaining);
+            break;
+        };
+        let tag = remaining[1..end].trim();
+        let closing = tag.starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split(|character: char| character.is_whitespace() || character == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        remaining = &remaining[end + 1..];
+        if !closing && matches!(name.as_str(), "script" | "style" | "template") {
+            if let Some(close_start) = find_html_closing_tag(remaining, &name) {
+                remaining = &remaining[close_start..];
+                remaining = find_tag_end(remaining)
+                    .map(|close_end| &remaining[close_end + 1..])
+                    .unwrap_or("");
+            } else {
+                remaining = "";
+            }
+        }
+        output.push(' ');
+    }
+    output.push_str(remaining);
+    output.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_tag_end(value: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, character) in value.char_indices().skip(1) {
+        match quote {
+            Some(delimiter) if character == delimiter => quote = None,
+            Some(_) => {}
+            None if matches!(character, '\'' | '"') => quote = Some(character),
+            None if character == '>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|candidate| candidate.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn find_html_closing_tag(haystack: &str, name: &str) -> Option<usize> {
+    let needle = format!("</{name}");
+    let mut offset = 0;
+    while let Some(relative) = find_ascii_case_insensitive(&haystack[offset..], &needle) {
+        let index = offset + relative;
+        let boundary = haystack.as_bytes().get(index + needle.len()).copied();
+        if boundary.is_some_and(|byte| byte == b'>' || byte.is_ascii_whitespace()) {
+            return Some(index);
+        }
+        offset = index + needle.len();
+    }
+    None
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_owned()
+    } else {
+        value.chars().take(max_chars - 1).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Format, Kind, Metadata};
+    use std::path::PathBuf;
+
+    fn document(title: &str, summary: &str, tags: &[&str], content: &str) -> Document {
+        Document {
+            metadata: Metadata {
+                title: title.into(),
+                summary: summary.into(),
+                tags: tags.iter().map(|tag| (*tag).into()).collect(),
+                kind: Kind::Principle,
+                domain: "rust".into(),
+                slug: title.to_lowercase().replace(' ', "-"),
+            },
+            path: PathBuf::from("document.md"),
+            content: content.into(),
+            format: Format::Markdown,
+        }
+    }
+
+    #[test]
+    fn title_matches_outrank_body_matches() {
+        let documents = vec![
+            document("Error Handling", "Typed failures", &["rust"], "Use Result."),
+            document(
+                "Testing",
+                "Test behavior",
+                &["quality"],
+                "Error handling matters.",
+            ),
+        ];
+        let hits = search(&documents, "error handling", 5);
+        assert_eq!(hits[0].document.metadata.title, "Error Handling");
+    }
+
+    #[test]
+    fn html_excerpts_hide_markup() {
+        let mut document = document("Boundaries", "Modules", &[], "<h1>Deep modules</h1>");
+        document.path = PathBuf::from("boundaries.html");
+        document.format = Format::Html;
+        let documents = [document];
+        let hits = search(&documents, "deep", 5);
+        assert_eq!(hits[0].excerpt, "Modules\nDeep modules");
+    }
+
+    #[test]
+    fn html_search_excludes_non_visible_content() {
+        let mut document = document(
+            "Boundaries",
+            "Visible guidance",
+            &[],
+            "<style>.secret { color: red }</style><script>hiddenToken()</script><p>Deep modules</p><!-- private -->",
+        );
+        document.path = PathBuf::from("boundaries.html");
+        document.format = Format::Html;
+        let documents = [document];
+        assert!(search(&documents, "hiddenToken", 5).is_empty());
+        assert_eq!(search(&documents, "deep", 5).len(), 1);
+    }
+
+    #[test]
+    fn html_search_ignores_quoted_attributes_with_angle_brackets() {
+        let mut document = document(
+            "Dialogs",
+            "Accessible overlays",
+            &[],
+            "<p title=\"secret > token\">Visible guidance</p>",
+        );
+        document.path = PathBuf::from("dialogs.html");
+        document.format = Format::Html;
+        let documents = [document];
+        assert!(search(&documents, "secret token", 5).is_empty());
+        assert_eq!(search(&documents, "visible", 5).len(), 1);
+    }
+
+    #[test]
+    fn html_search_requires_exact_hidden_element_closing_tags() {
+        let mut document = document(
+            "Scripts",
+            "Browser behavior",
+            &[],
+            "<script>const example = '</scripture>'; hiddenToken();</script><p>Visible</p>",
+        );
+        document.path = PathBuf::from("scripts.html");
+        document.format = Format::Html;
+        let documents = [document];
+        assert!(search(&documents, "hiddenToken", 5).is_empty());
+        assert_eq!(search(&documents, "visible", 5).len(), 1);
+    }
+}
