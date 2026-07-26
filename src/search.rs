@@ -11,15 +11,22 @@ pub struct SearchHit<'a> {
 }
 
 pub fn search<'a>(documents: &'a [Document], query: &str, limit: usize) -> Vec<SearchHit<'a>> {
-    let terms: Vec<_> = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
+    let query = query.to_lowercase();
+    let terms: Vec<_> = query.split_whitespace().map(str::to_owned).collect();
+
+    // One pass over the corpus collects raw counts, so term rarity can be derived
+    // without scanning everything a second time.
+    let tallies: Vec<_> = documents
+        .iter()
+        .map(|document| Tally::of(document, &query, &terms))
         .collect();
+    let weights = rarity_weights(&tallies, terms.len(), documents.len());
+
     let mut ranked: Vec<_> = documents
         .iter()
-        .filter_map(|document| {
-            let score = score(document, query, &terms);
+        .zip(&tallies)
+        .filter_map(|(document, tally)| {
+            let score = tally.score(&weights);
             (terms.is_empty() || score > 0.0).then_some((document, score))
         })
         .collect();
@@ -33,6 +40,7 @@ pub fn search<'a>(documents: &'a [Document], query: &str, limit: usize) -> Vec<S
                 .then_with(|| left.path.cmp(&right.path))
         })
     });
+
     // Excerpts are only built for the results that survive `limit`; generating one per
     // scored document made every keystroke in the picker O(corpus).
     ranked.truncate(limit);
@@ -46,32 +54,98 @@ pub fn search<'a>(documents: &'a [Document], query: &str, limit: usize) -> Vec<S
         .collect()
 }
 
-fn score(document: &Document, query: &str, terms: &[String]) -> f64 {
-    if terms.is_empty() {
-        return 1.0;
-    }
-    let title = document.metadata.title.to_lowercase();
-    let slug = document.metadata.slug.to_lowercase();
-    let summary = document.metadata.summary.to_lowercase();
-    let tags = document.metadata.tags.join(" ").to_lowercase();
-    let content = searchable_content(document);
-    let query = query.to_lowercase();
+/// How often each query term appears in each searchable field of one document.
+struct Tally {
+    terms: Vec<FieldCounts>,
+    exact: bool,
+    fuzzy: f64,
+}
 
-    let mut score = 0.0;
-    if title == query || slug == query {
-        score += 100.0;
-    }
-    score += fuzzy_score(&title, &query).unwrap_or(0.0) * 8.0;
-    score += fuzzy_score(&slug, &query).unwrap_or(0.0) * 7.0;
+#[derive(Default)]
+struct FieldCounts {
+    title: usize,
+    slug: usize,
+    tags: usize,
+    summary: usize,
+    content: usize,
+}
 
-    for term in terms {
-        score += occurrences(&title, term) as f64 * 12.0;
-        score += occurrences(&slug, term) as f64 * 10.0;
-        score += occurrences(&tags, term) as f64 * 8.0;
-        score += occurrences(&summary, term) as f64 * 5.0;
-        score += occurrences(&content, term).min(8) as f64;
+impl FieldCounts {
+    fn matched(&self) -> bool {
+        self.title + self.slug + self.tags + self.summary + self.content > 0
     }
-    score
+
+    /// Metadata is a stronger signal than body text, and body matches are capped so a
+    /// long document cannot win on repetition alone.
+    fn weighted(&self) -> f64 {
+        self.title as f64 * 12.0
+            + self.slug as f64 * 10.0
+            + self.tags as f64 * 8.0
+            + self.summary as f64 * 5.0
+            + self.content.min(8) as f64
+    }
+}
+
+impl Tally {
+    fn of(document: &Document, query: &str, terms: &[String]) -> Self {
+        let title = document.metadata.title.to_lowercase();
+        let slug = document.metadata.slug.to_lowercase();
+        let summary = document.metadata.summary.to_lowercase();
+        let tags = document.metadata.tags.join(" ").to_lowercase();
+        let content = searchable_content(document);
+
+        let counts = terms
+            .iter()
+            .map(|term| FieldCounts {
+                title: occurrences(&title, term),
+                slug: occurrences(&slug, term),
+                tags: occurrences(&tags, term),
+                summary: occurrences(&summary, term),
+                content: occurrences(&content, term),
+            })
+            .collect();
+
+        Self {
+            terms: counts,
+            exact: title == query || slug == query,
+            fuzzy: fuzzy_score(&title, query).unwrap_or(0.0) * 8.0
+                + fuzzy_score(&slug, query).unwrap_or(0.0) * 7.0,
+        }
+    }
+
+    fn score(&self, weights: &[f64]) -> f64 {
+        if self.terms.is_empty() {
+            return 1.0;
+        }
+
+        let mut score = if self.exact { 100.0 } else { 0.0 };
+        score += self.fuzzy;
+        for (counts, weight) in self.terms.iter().zip(weights) {
+            score += counts.weighted() * weight;
+        }
+
+        score
+    }
+}
+
+/// Weights each term by how few documents contain it.
+///
+/// A term present in every document separates nothing, so `one` in `one bad file`
+/// should not outweigh `bad`. Without this, a common word carried by a long document
+/// outranked the document the rarer terms actually pointed at.
+fn rarity_weights(tallies: &[Tally], terms: usize, documents: usize) -> Vec<f64> {
+    (0..terms)
+        .map(|term| {
+            let containing = tallies
+                .iter()
+                .filter(|tally| tally.terms[term].matched())
+                .count();
+            match containing {
+                0 => 0.0,
+                containing => (1.0 + documents as f64 / containing as f64).ln(),
+            }
+        })
+        .collect()
 }
 
 fn searchable_content(document: &Document) -> String {

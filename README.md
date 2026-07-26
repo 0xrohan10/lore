@@ -181,6 +181,7 @@ lore show SLUG           Print one complete document with metadata
 lore edit SLUG           Edit a document and validate the wiki afterward
 lore remove SLUG         Permanently remove an unreferenced document
 lore list                List slugs, kinds, domains, and paths
+lore drafts [prune]      List drafts left by an interrupted edit, or remove them
 lore check               Validate every document and wiki link
 lore --help              Show command help
 lore --version           Show the version
@@ -215,6 +216,8 @@ Individual documents are limited to 2 MiB, and the in-memory search corpus is li
 The utility does not initialize or operate Git. If the configured docs directory is already a repository, normal Git history provides recovery for edits and removals.
 
 If a newly created document cannot be validated non-interactively or its editor fails, `lore` moves the draft into the hidden `<docs-root>/.lore-drafts/` directory and reports its recovery path. Explicitly choosing to discard a draft removes it permanently.
+
+Run `lore drafts` to see what has accumulated there and `lore drafts prune` to remove all of it.
 
 ## Environment
 

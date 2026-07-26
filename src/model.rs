@@ -17,6 +17,7 @@ const MAX_IDENTIFIER_CHARS: usize = 80;
 const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_WIKI_BYTES: u64 = 64 * 1024 * 1024;
 const MARKER_NAME: &str = ".lore.toml";
+const DRAFTS_NAME: &str = ".lore-drafts";
 const LOCK_NAME: &str = ".lore.lock";
 const PENDING_SUFFIX: &str = ".lore-pending";
 const COMMITTED_SUFFIX: &str = ".lore-committed";
@@ -166,6 +167,12 @@ struct AgentMetadata<'a> {
 
 pub struct Wiki {
     root: PathBuf,
+}
+
+/// A directory of files preserved after an edit was interrupted or abandoned.
+pub struct Draft {
+    pub path: PathBuf,
+    pub files: Vec<String>,
 }
 
 pub struct WikiLock {
@@ -692,7 +699,7 @@ impl Wiki {
     }
 
     pub fn quarantine(&self, document: &Document) -> Result<PathBuf> {
-        let drafts = self.root.join(".lore-drafts");
+        let drafts = self.root.join(DRAFTS_NAME);
         ensure_directory(&drafts)?;
 
         let staging = create_staging_directory(&drafts, &document.metadata.slug)?;
@@ -749,6 +756,52 @@ impl Wiki {
         }
 
         Ok(staging)
+    }
+
+    /// Drafts preserved under `.lore-drafts` by an interrupted or abandoned edit.
+    /// Nothing else reports these, so without a way to list them they accumulate
+    /// unseen.
+    pub fn drafts(&self) -> Result<Vec<Draft>> {
+        let root = self.root.join(DRAFTS_NAME);
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(Error::io("read", &root)(err)),
+        };
+
+        let mut drafts = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(Error::io("read", &root))?;
+            let path = entry.path();
+            if !entry
+                .file_type()
+                .map_err(Error::io("inspect", &path))?
+                .is_dir()
+            {
+                continue;
+            }
+
+            let mut files: Vec<String> = fs::read_dir(&path)
+                .map_err(Error::io("read", &path))?
+                .flatten()
+                .map(|file| file.file_name().to_string_lossy().into_owned())
+                .collect();
+            files.sort();
+            drafts.push(Draft { path, files });
+        }
+        drafts.sort_by(|left, right| left.path.cmp(&right.path));
+
+        Ok(drafts)
+    }
+
+    /// Removes every preserved draft, returning how many were removed.
+    pub fn discard_drafts(&self) -> Result<usize> {
+        let drafts = self.drafts()?;
+        for draft in &drafts {
+            fs::remove_dir_all(&draft.path).map_err(Error::io("remove", &draft.path))?;
+        }
+
+        Ok(drafts.len())
     }
 
     pub fn has_artifacts(&self, document: &Document) -> bool {
@@ -1122,7 +1175,7 @@ fn recover_interrupted_writes(
         if matches!(Format::from_path(&path), Some(Format::Text | Format::Html))
             && !sidecar_path(&path).is_file()
         {
-            let drafts = root.join(".lore-drafts");
+            let drafts = root.join(DRAFTS_NAME);
             ensure_directory(&drafts)?;
 
             let slug = path
@@ -1194,7 +1247,7 @@ fn recover_pending_document(
         });
     }
 
-    let drafts = root.join(".lore-drafts");
+    let drafts = root.join(DRAFTS_NAME);
     ensure_directory(&drafts)?;
     let staging = drafts.join(format!("pending-{}", record.id));
     ensure_directory(&staging)?;

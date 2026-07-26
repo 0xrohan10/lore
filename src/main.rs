@@ -59,6 +59,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "edit" => edit_command(&wiki, required(&arguments, 1, "edit")?),
         "remove" | "rm" => remove_command(&wiki, required(&arguments, 1, "remove")?),
         "list" | "ls" => list_command(&wiki),
+        "drafts" => drafts_command(&wiki, &arguments[1..]),
         "check" => check_command(&wiki),
         _ => search_command(&wiki, &arguments.join(" "), true),
     }
@@ -251,6 +252,35 @@ fn list_command(wiki: &Wiki) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Lists what an interrupted or abandoned edit left behind, and prunes it on request.
+fn drafts_command(wiki: &Wiki, arguments: &[String]) -> Result<()> {
+    match arguments.first().map(String::as_str) {
+        None => {
+            let _lock = wiki.lock_shared()?;
+            for draft in wiki.drafts()? {
+                let relative = draft.path.strip_prefix(wiki.root()).unwrap_or(&draft.path);
+                print_stdout_line(&format!(
+                    "{}\t{}",
+                    relative.display(),
+                    draft.files.join(", ")
+                ));
+            }
+
+            Ok(())
+        }
+        Some("prune") => {
+            let _lock = wiki.lock_exclusive()?;
+            let removed = wiki.discard_drafts()?;
+            print_stdout_line(&format!("Removed {removed} draft(s)"));
+
+            Ok(())
+        }
+        Some(command) => Err(Error::UnknownDraftsCommand {
+            command: command.to_owned(),
+        }),
+    }
 }
 
 fn check_command(wiki: &Wiki) -> Result<()> {
@@ -457,8 +487,8 @@ pub(crate) fn escape_terminal_controls(value: &str) -> String {
 fn print_help() {
     println!(
         "lore {VERSION} - local, LLM-friendly personal knowledge\n\n\
-Usage:\n  lore [QUERY]\n  lore init [PATH]\n  lore search [QUERY]\n  lore context [QUERY]\n  lore add --kind KIND --domain DOMAIN [--format FORMAT] TITLE\n  lore show SLUG\n  lore edit SLUG\n  lore remove SLUG\n  lore list\n  lore check\n\n\
-Commands:\n  init     Choose and initialize the persistent docs location\n  search   Fuzzy-search documents; interactive on a TTY, excerpts otherwise\n  context  Print ranked excerpts for an agent, even on a TTY\n  add      Create a document from an editor template\n  show     Print one complete document for an agent\n  edit     Open a document and validate it after editing\n  remove   Permanently remove a document and its metadata\n  list     List all managed documents\n  check    Validate metadata, paths, unique slugs, and wiki links\n\n\
+Usage:\n  lore [QUERY]\n  lore init [PATH]\n  lore search [QUERY]\n  lore context [QUERY]\n  lore add --kind KIND --domain DOMAIN [--format FORMAT] TITLE\n  lore show SLUG\n  lore edit SLUG\n  lore remove SLUG\n  lore list\n  lore drafts [prune]\n  lore check\n\n\
+Commands:\n  init     Choose and initialize the persistent docs location\n  search   Fuzzy-search documents; interactive on a TTY, excerpts otherwise\n  context  Print ranked excerpts for an agent, even on a TTY\n  add      Create a document from an editor template\n  show     Print one complete document for an agent\n  edit     Open a document and validate it after editing\n  remove   Permanently remove a document and its metadata\n  list     List all managed documents\n  drafts   List drafts left by an interrupted edit; `prune` removes them\n  check    Validate metadata, paths, unique slugs, and wiki links\n\n\
 Add options:\n  -k, --kind principle|recipe\n  -d, --domain DOMAIN\n  -f, --format md|txt|html  [default: md]\n\n\
 Environment:\n  LORE_PATH     Override the configured docs location\n  LORE_CONFIG   Override the config file location\n  VISUAL        Preferred editor command\n  EDITOR        Fallback editor command"
     );

@@ -34,6 +34,7 @@
 - Treat Markdown frontmatter and text/HTML sidecars as one logical metadata schema.
 - Rebuild search state from disk; do not add a persistent index without a concrete performance need. Precomputing a lowercased corpus was measured and is slower than lowercasing per document, which stays cache-hot; the real cost is the per-term scan.
 - Keep `context` output bounded and stable for LLM callers.
+- Weight query terms by rarity and match at word starts; validate ranking changes against a query set with expected answers rather than the one query that prompted them.
 - Return typed errors, never `String`. Add a variant to `Error` or `ValidationError` rather than formatting a message at the call site, and reuse `Error::io("verb", path)` for filesystem failures.
 - Assert on error variants with `matches!` in tests, not on substrings of their rendered text.
 - Add focused Rust tests for storage, validation, links, ranking, and lifecycle changes, and a `tests/cli.rs` case for anything that changes argument handling, exit codes, or stderr.

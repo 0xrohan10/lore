@@ -252,6 +252,8 @@ pub enum Error {
     UnknownOption { option: String },
     #[error("unknown add option `{option}`")]
     UnknownAddOption { option: String },
+    #[error("unknown drafts command `{command}`; use `lore drafts` or `lore drafts prune`")]
+    UnknownDraftsCommand { command: String },
     #[error("init accepts at most one path")]
     InitTooManyPaths,
     #[error("init requires a path when stdin is not a terminal")]

@@ -579,6 +579,46 @@ fn one_broken_document_does_not_hide_the_others() {
     assert!(check.stderr.contains("broken.md"));
 }
 
+// ---- drafts ----
+
+/// Abandoned edits are preserved on purpose, but nothing else reports them, so they
+/// accumulate unseen without a way to list and clear them.
+#[test]
+fn drafts_are_listed_and_prunable() {
+    let fixture = Fixture::new();
+    fixture.init();
+    assert!(fixture.run(&["drafts"]).stdout.is_empty());
+
+    // `true` exits cleanly without filling in the required summary.
+    for title in ["First Attempt", "Second Attempt"] {
+        let output =
+            fixture.run_with_editor("true", &["add", "-k", "principle", "-d", "rust", title]);
+        assert_eq!(output.code, Some(1));
+    }
+
+    let listed = fixture.run(&["drafts"]);
+    assert!(listed.success(), "{}", listed.stderr);
+    assert_eq!(listed.stdout.lines().count(), 2);
+    assert!(listed.stdout.contains("first-attempt.md"));
+    assert!(listed.stdout.contains(".lore-drafts/"));
+
+    let pruned = fixture.run(&["drafts", "prune"]);
+    assert!(pruned.success(), "{}", pruned.stderr);
+    assert!(pruned.stdout.contains("Removed 2 draft(s)"));
+    assert!(fixture.run(&["drafts"]).stdout.is_empty());
+    assert!(fixture.drafts().is_empty());
+}
+
+#[test]
+fn drafts_rejects_an_unknown_subcommand() {
+    let fixture = Fixture::new();
+    fixture.init();
+
+    let output = fixture.run(&["drafts", "explode"]);
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains("unknown drafts command `explode`"));
+}
+
 // ---- removal ----
 
 #[test]
