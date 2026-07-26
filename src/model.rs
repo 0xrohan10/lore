@@ -1,9 +1,11 @@
+use crate::error::{Error, Field, Result, ValidationError};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
@@ -30,15 +32,19 @@ pub enum Kind {
     Recipe,
 }
 
-impl Kind {
-    pub fn parse(value: &str) -> Result<Self, String> {
+impl FromStr for Kind {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
         match value {
             "principle" | "principles" => Ok(Self::Principle),
             "recipe" | "recipes" => Ok(Self::Recipe),
-            _ => Err("kind must be `principle` or `recipe`".into()),
+            _ => Err(Error::InvalidKind),
         }
     }
+}
 
+impl Kind {
     pub fn directory(self) -> &'static str {
         match self {
             Self::Principle => "principles",
@@ -63,16 +69,20 @@ pub enum Format {
     Html,
 }
 
-impl Format {
-    pub fn parse(value: &str) -> Result<Self, String> {
+impl FromStr for Format {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
         match value {
             "md" | "markdown" => Ok(Self::Markdown),
             "txt" | "text" => Ok(Self::Text),
             "html" | "htm" => Ok(Self::Html),
-            _ => Err("format must be `md`, `txt`, or `html`".into()),
+            _ => Err(Error::InvalidFormat),
         }
     }
+}
 
+impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Markdown => "md",
@@ -190,11 +200,12 @@ impl Wiki {
         &self.root
     }
 
-    pub fn initialize(&self) -> Result<(), String> {
+    pub fn initialize(&self) -> Result<()> {
         ensure_directory(&self.root)?;
         let _lock = self.lock(true)?;
         ensure_directory(&self.root.join("principles"))?;
         ensure_directory(&self.root.join("recipes"))?;
+
         let marker = self.root.join(MARKER_NAME);
         if marker.exists() {
             validate_marker(&marker)?;
@@ -202,38 +213,41 @@ impl Wiki {
         } else {
             recover_interrupted_writes(&self.root, &self.root, false)?;
         }
-        self.validate().map_err(|errors| errors.join("\n"))?;
+
+        self.validate().map_err(Error::Invalid)?;
+
         if marker.exists() {
             return Ok(());
         }
+
         let content = toml::to_string_pretty(&Marker {
             version: MARKER_VERSION,
-        })
-        .map_err(error)?;
+        })?;
         write_artifacts(&[(&marker, content.as_bytes())])
     }
 
-    pub fn open(&self) -> Result<(), String> {
+    pub fn open(&self) -> Result<()> {
         ensure_existing_directory(&self.root)?;
         ensure_existing_directory(&self.root.join("principles"))?;
         ensure_existing_directory(&self.root.join("recipes"))?;
         validate_marker(&self.root.join(MARKER_NAME))?;
+
         let _lock = self.lock(true)?;
         recover_interrupted_writes(&self.root, &self.root, true)
     }
 
-    pub fn lock_shared(&self) -> Result<WikiLock, String> {
+    pub fn lock_shared(&self) -> Result<WikiLock> {
         self.lock(false)
     }
 
-    pub fn lock_exclusive(&self) -> Result<WikiLock, String> {
+    pub fn lock_exclusive(&self) -> Result<WikiLock> {
         self.lock(true)
     }
 
-    fn lock(&self, exclusive: bool) -> Result<WikiLock, String> {
+    fn lock(&self, exclusive: bool) -> Result<WikiLock> {
         let path = self.root.join(LOCK_NAME);
         if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(format!("wiki lock cannot be a symlink: {}", path.display()));
+            return Err(Error::LockSymlink { path });
         }
         let file = OpenOptions::new()
             .read(true)
@@ -241,28 +255,46 @@ impl Wiki {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(|err| format!("could not open wiki lock {}: {err}", path.display()))?;
-        if exclusive {
-            file.lock_exclusive()
+            .map_err(Error::io("open wiki lock", &path))?;
+
+        let attempt = if exclusive {
+            FileExt::try_lock_exclusive(&file)
         } else {
-            file.lock_shared()
+            FileExt::try_lock_shared(&file)
+        };
+        match attempt {
+            Ok(()) => return Ok(WikiLock { file }),
+            Err(err) if is_lock_contention(&err) => {}
+            Err(err) => return Err(Error::io("lock wiki", &self.root)(err)),
         }
-        .map_err(|err| format!("could not lock wiki {}: {err}", self.root.display()))?;
+        crate::print_stderr_line(&format!(
+            "waiting for another lore process to finish with {}",
+            self.root.display()
+        ));
+        if exclusive {
+            FileExt::lock_exclusive(&file)
+        } else {
+            FileExt::lock_shared(&file)
+        }
+        .map_err(Error::io("lock wiki", &self.root))?;
         Ok(WikiLock { file })
     }
 
-    pub fn documents(&self) -> Result<Vec<Document>, String> {
+    /// Reads every document, keeping the ones that parsed and collecting a message for
+    /// each one that did not. Whole-wiki failures stay fatal; a single bad file does not.
+    fn load(&self) -> Result<(Vec<Document>, Vec<ValidationError>)> {
         let mut paths = Vec::new();
         collect_documents(&self.root, &mut paths)?;
+
         let total_bytes = paths.iter().try_fold(0_u64, |total, path| {
             let primary_bytes = fs::symlink_metadata(path)
-                .map_err(|err| format!("could not inspect {}: {err}", path.display()))?
+                .map_err(Error::io("inspect", path))?
                 .len();
             let sidecar_bytes = match Format::from_path(path) {
                 Some(Format::Text | Format::Html) => {
                     let sidecar = sidecar_path(path);
                     fs::symlink_metadata(&sidecar)
-                        .map_err(|err| format!("could not inspect {}: {err}", sidecar.display()))?
+                        .map_err(Error::io("inspect", &sidecar))?
                         .len()
                 }
                 _ => 0,
@@ -270,18 +302,24 @@ impl Wiki {
             total
                 .checked_add(primary_bytes)
                 .and_then(|value| value.checked_add(sidecar_bytes))
-                .ok_or_else(|| "wiki size overflowed".to_owned())
+                .ok_or(Error::WikiSizeOverflow)
         })?;
+
         if total_bytes > MAX_WIKI_BYTES {
-            return Err(format!(
-                "wiki documents exceed the {} MiB indexing limit",
-                MAX_WIKI_BYTES / 1024 / 1024
-            ));
+            return Err(Error::WikiTooLarge {
+                limit_mib: MAX_WIKI_BYTES / 1024 / 1024,
+            });
         }
-        let mut documents = paths
-            .into_iter()
-            .map(|path| self.read_document(path))
-            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut documents = Vec::with_capacity(paths.len());
+        let mut failures = Vec::new();
+        for path in paths {
+            match self.read_document(path) {
+                Ok(document) => documents.push(document),
+                Err(error) => failures.push(ValidationError::Unreadable(error)),
+            }
+        }
+
         documents.sort_by(|left, right| {
             left.metadata
                 .title
@@ -289,22 +327,55 @@ impl Wiki {
                 .then_with(|| left.metadata.slug.cmp(&right.metadata.slug))
                 .then_with(|| left.path.cmp(&right.path))
         });
-        Ok(documents)
+
+        Ok((documents, failures))
     }
 
-    pub fn read_document(&self, path: PathBuf) -> Result<Document, String> {
+    pub fn documents(&self) -> Result<Vec<Document>> {
+        let (documents, failures) = self.load()?;
+        if failures.is_empty() {
+            Ok(documents)
+        } else {
+            Err(Error::Invalid(failures))
+        }
+    }
+
+    /// Documents that parsed and individually validated, plus a warning for each one
+    /// left out. Retrieval commands use this so one broken file cannot hide the wiki.
+    pub fn readable_documents(&self) -> Result<(Vec<Document>, Vec<ValidationError>)> {
+        let (documents, mut warnings) = self.load()?;
+        let mut readable = Vec::with_capacity(documents.len());
+
+        for document in documents {
+            let mut errors = validate_metadata(&document, &self.root);
+            if errors.is_empty() {
+                readable.push(document);
+            } else {
+                warnings.append(&mut errors);
+            }
+        }
+
+        Ok((readable, warnings))
+    }
+
+    pub fn read_document(&self, path: PathBuf) -> Result<Document> {
         let format = Format::from_path(&path)
-            .ok_or_else(|| format!("unsupported document: {}", path.display()))?;
+            .ok_or_else(|| Error::UnsupportedDocument { path: path.clone() })?;
         let raw = read_regular_file(&path)?;
+
         let (metadata, content) = if format == Format::Markdown {
             parse_markdown(&path, &raw)?
         } else {
             let metadata_path = sidecar_path(&path);
             let metadata_raw = read_regular_file(&metadata_path)?;
-            let metadata = toml::from_str(&metadata_raw)
-                .map_err(|err| format!("invalid metadata {}: {err}", metadata_path.display()))?;
+            let metadata =
+                toml::from_str(&metadata_raw).map_err(|source| Error::InvalidSidecar {
+                    path: metadata_path,
+                    source,
+                })?;
             (metadata, raw)
         };
+
         Ok(Document {
             metadata,
             path,
@@ -313,11 +384,33 @@ impl Wiki {
         })
     }
 
-    pub fn find(&self, slug: &str) -> Result<Document, String> {
+    pub fn find(&self, slug: &str) -> Result<Document> {
         self.valid_documents()?
             .into_iter()
             .find(|document| document.metadata.slug == slug)
-            .ok_or_else(|| format!("no document has slug `{slug}`"))
+            .ok_or_else(|| Error::UnknownSlug {
+                slug: slug.to_owned(),
+            })
+    }
+
+    /// Looks a document up without requiring the rest of the wiki to be valid. A slug
+    /// that resolves to more than one readable document is still ambiguous and fails.
+    pub fn find_readable(&self, slug: &str) -> Result<(Document, Vec<ValidationError>)> {
+        let (documents, warnings) = self.readable_documents()?;
+
+        let mut matches = documents
+            .into_iter()
+            .filter(|document| document.metadata.slug == slug);
+        let document = matches.next().ok_or_else(|| Error::UnknownSlug {
+            slug: slug.to_owned(),
+        })?;
+        if matches.next().is_some() {
+            return Err(Error::AmbiguousSlug {
+                slug: slug.to_owned(),
+            });
+        }
+
+        Ok((document, warnings))
     }
 
     pub fn create_template(
@@ -326,37 +419,48 @@ impl Wiki {
         kind: Kind,
         domain: &str,
         format: Format,
-    ) -> Result<Document, String> {
+    ) -> Result<Document> {
         let domain = slugify(domain);
         let slug = slugify(title);
+
         if title.trim().chars().count() > MAX_TITLE_CHARS {
-            return Err(format!("title cannot exceed {MAX_TITLE_CHARS} characters"));
+            return Err(Error::FieldTooLong {
+                field: Field::Title,
+                max: MAX_TITLE_CHARS,
+            });
         }
         if title.chars().any(char::is_control) {
-            return Err("title cannot contain control characters".into());
+            return Err(Error::TitleControlCharacters);
         }
         if domain.is_empty() {
-            return Err("domain must contain a letter or number".into());
+            return Err(Error::FieldHasNoWordCharacter {
+                field: Field::Domain,
+            });
         }
         if slug.is_empty() {
-            return Err("title must contain a letter or number".into());
+            return Err(Error::FieldHasNoWordCharacter {
+                field: Field::Title,
+            });
         }
         if domain.chars().count() > MAX_IDENTIFIER_CHARS {
-            return Err(format!(
-                "domain cannot exceed {MAX_IDENTIFIER_CHARS} characters"
-            ));
+            return Err(Error::FieldTooLong {
+                field: Field::Domain,
+                max: MAX_IDENTIFIER_CHARS,
+            });
         }
         if slug.chars().count() > MAX_IDENTIFIER_CHARS {
-            return Err(format!(
-                "slug cannot exceed {MAX_IDENTIFIER_CHARS} characters"
-            ));
+            return Err(Error::FieldTooLong {
+                field: Field::Slug,
+                max: MAX_IDENTIFIER_CHARS,
+            });
         }
+
         if self
             .documents()?
             .iter()
             .any(|document| document.metadata.slug == slug)
         {
-            return Err(format!("a document with slug `{slug}` already exists"));
+            return Err(Error::SlugExists { slug });
         }
 
         let kind_directory = self.root.join(kind.directory());
@@ -364,10 +468,12 @@ impl Wiki {
         let directory = kind_directory.join(&domain);
         ensure_directory(&directory)?;
         ensure_within(&self.root, &directory)?;
+
         let path = directory.join(format!("{slug}.{}", format.extension()));
         if path.exists() {
-            return Err(format!("{} already exists", path.display()));
+            return Err(Error::AlreadyExists { path });
         }
+
         let metadata = Metadata {
             title: title.trim().to_owned(),
             summary: String::new(),
@@ -376,7 +482,9 @@ impl Wiki {
             domain,
             slug,
         };
+
         let content = write_template(&path, format, &metadata)?;
+
         Ok(Document {
             metadata,
             path,
@@ -385,20 +493,18 @@ impl Wiki {
         })
     }
 
-    pub fn validate(&self) -> Result<Vec<Document>, Vec<String>> {
-        let documents = self.documents().map_err(|message| vec![message])?;
-        let mut errors = Vec::new();
+    pub fn validate(&self) -> std::result::Result<Vec<Document>, Vec<ValidationError>> {
+        let (documents, mut errors) = self.load().map_err(|error| vec![error.into()])?;
         let mut slugs: HashMap<&str, &Path> = HashMap::new();
 
         for document in &documents {
-            validate_metadata(document, &self.root, &mut errors);
+            errors.extend(validate_metadata(document, &self.root));
             if let Some(previous) = slugs.insert(&document.metadata.slug, &document.path) {
-                errors.push(format!(
-                    "duplicate slug `{}` in {} and {}",
-                    document.metadata.slug,
-                    previous.display(),
-                    document.path.display()
-                ));
+                errors.push(ValidationError::DuplicateSlug {
+                    slug: document.metadata.slug.clone(),
+                    first: previous.to_path_buf(),
+                    second: document.path.clone(),
+                });
             }
         }
 
@@ -409,11 +515,10 @@ impl Wiki {
         for document in &documents {
             for link in document.links() {
                 if !known.contains(link.as_str()) {
-                    errors.push(format!(
-                        "{} links to unknown slug `[[{}]]`",
-                        document.path.display(),
-                        link
-                    ));
+                    errors.push(ValidationError::UnknownLink {
+                        path: document.path.clone(),
+                        slug: link,
+                    });
                 }
             }
         }
@@ -425,12 +530,15 @@ impl Wiki {
         }
     }
 
-    pub fn remove(&self, slug: &str) -> Result<PathBuf, String> {
+    pub fn remove(&self, slug: &str) -> Result<PathBuf> {
         let documents = self.valid_documents()?;
+
         let document = documents
             .iter()
             .find(|document| document.metadata.slug == slug)
-            .ok_or_else(|| format!("no document has slug `{slug}`"))?;
+            .ok_or_else(|| Error::UnknownSlug {
+                slug: slug.to_owned(),
+            })?;
         let backlinks: Vec<_> = documents
             .iter()
             .filter(|candidate| candidate.metadata.slug != slug)
@@ -438,43 +546,53 @@ impl Wiki {
             .map(|candidate| candidate.metadata.slug.as_str())
             .collect();
         if !backlinks.is_empty() {
-            return Err(format!(
-                "cannot remove `{slug}`; linked from {}",
-                backlinks.join(", ")
-            ));
+            return Err(Error::LinkedFrom {
+                slug: slug.to_owned(),
+                sources: backlinks.into_iter().map(str::to_owned).collect(),
+            });
         }
+
         let path = document.path.clone();
         self.discard(document)?;
+
         Ok(path)
     }
 
-    pub fn commit(&self, document: &Document) -> Result<Option<String>, String> {
+    pub fn commit(&self, document: &Document) -> Result<Option<String>> {
         let pending = document.pending_path();
         let record = read_transaction_record(&pending)?;
         validate_transaction_record(&pending, &record)?;
+
         sync_transaction_artifacts(
             document
                 .path
                 .parent()
-                .ok_or_else(|| format!("{} has no parent directory", document.path.display()))?,
+                .ok_or_else(|| Error::NoParentDirectory {
+                    path: document.path.clone(),
+                })?,
             &record,
         )?;
-        let content = toml::to_string_pretty(&record).map_err(error)?;
+
+        let content = toml::to_string_pretty(&record)?;
         let committed = document.committed_path();
         write_artifacts(&[(&committed, content.as_bytes())])?;
-        fs::remove_file(&pending)
-            .map_err(|err| format!("could not commit {}: {err}", document.path.display()))?;
+        fs::remove_file(&pending).map_err(Error::io("commit", &document.path))?;
+
         let parent = document
             .path
             .parent()
-            .ok_or_else(|| format!("{} has no parent directory", document.path.display()))?;
+            .ok_or_else(|| Error::NoParentDirectory {
+                path: document.path.clone(),
+            })?;
+
         if let Err(err) = sync_directory(parent) {
             return Ok(Some(format!(
                 "document was committed, but pending-marker cleanup was not durably synced: {err}"
             )));
         }
-        fs::remove_file(&committed)
-            .map_err(|err| format!("could not clean up {}: {err}", committed.display()))?;
+
+        fs::remove_file(&committed).map_err(Error::io("clean up", &committed))?;
+
         Ok(sync_directory(parent).err().map(|err| {
             format!(
                 "document was committed, but commit-marker cleanup was not durably synced: {err}"
@@ -482,115 +600,113 @@ impl Wiki {
         }))
     }
 
-    pub fn discard(&self, document: &Document) -> Result<(), String> {
+    pub fn discard(&self, document: &Document) -> Result<()> {
         let parent = document
             .path
             .parent()
-            .ok_or_else(|| format!("{} has no parent directory", document.path.display()))?;
+            .ok_or_else(|| Error::NoParentDirectory {
+                path: document.path.clone(),
+            })?;
         let staging = create_staging_directory(parent, &document.metadata.slug)?;
-        let staged_document = staging.join(
-            document
-                .path
-                .file_name()
-                .ok_or_else(|| format!("{} has no file name", document.path.display()))?,
-        );
-        fs::rename(&document.path, &staged_document).map_err(error)?;
+
+        let staged_document =
+            staging.join(document.path.file_name().ok_or_else(|| Error::NoFileName {
+                path: document.path.clone(),
+            })?);
+        fs::rename(&document.path, &staged_document).map_err(Error::io("stage", &document.path))?;
+
         if let Some(sidecar) = document.sidecar_path() {
-            let staged_sidecar = staging.join(
-                sidecar
-                    .file_name()
-                    .ok_or_else(|| format!("{} has no file name", sidecar.display()))?,
-            );
-            if let Err(sidecar_error) = fs::rename(&sidecar, staged_sidecar) {
+            let staged_sidecar =
+                staging.join(sidecar.file_name().ok_or_else(|| Error::NoFileName {
+                    path: sidecar.clone(),
+                })?);
+            if let Err(source) = fs::rename(&sidecar, staged_sidecar) {
                 let rollback = fs::rename(&staged_document, &document.path);
                 let _ = fs::remove_dir(&staging);
-                return match rollback {
-                    Ok(()) => Err(format!("could not stage {}: {sidecar_error}", sidecar.display())),
-                    Err(rollback_error) => Err(format!(
-                        "could not stage {}: {sidecar_error}; document recovery is in {}: {rollback_error}",
-                        sidecar.display(),
-                        staging.display()
-                    )),
-                };
+                return Err(match rollback {
+                    Ok(()) => Error::io("stage", sidecar)(source),
+                    Err(rollback) => Error::StageFailedAfterRollback {
+                        path: sidecar,
+                        source,
+                        staging,
+                        rollback,
+                    },
+                });
             }
         }
+
         let pending = document.pending_path();
         if pending.exists() {
-            let staged_pending = staging.join(
-                pending
-                    .file_name()
-                    .ok_or_else(|| format!("{} has no file name", pending.display()))?,
-            );
-            fs::rename(&pending, staged_pending)
-                .map_err(|err| format!("could not stage {}: {err}", pending.display()))?;
+            let staged_pending =
+                staging.join(pending.file_name().ok_or_else(|| Error::NoFileName {
+                    path: pending.clone(),
+                })?);
+            fs::rename(&pending, staged_pending).map_err(Error::io("stage", &pending))?;
         }
-        fs::remove_dir_all(&staging).map_err(|err| {
-            format!(
-                "document was removed from the wiki but cleanup failed; recoverable files remain in {}: {err}",
-                staging.display()
-            )
+
+        fs::remove_dir_all(&staging).map_err(|source| Error::CleanupFailed {
+            staging: staging.clone(),
+            source,
         })
     }
 
-    pub fn quarantine(&self, document: &Document) -> Result<PathBuf, String> {
+    pub fn quarantine(&self, document: &Document) -> Result<PathBuf> {
         let drafts = self.root.join(".lore-drafts");
         ensure_directory(&drafts)?;
+
         let staging = create_staging_directory(&drafts, &document.metadata.slug)?;
         let mut staged_document = None;
+
         if fs::symlink_metadata(&document.path).is_ok() {
-            let staged = staging.join(
-                document
-                    .path
-                    .file_name()
-                    .ok_or_else(|| format!("{} has no file name", document.path.display()))?,
-            );
-            fs::rename(&document.path, &staged).map_err(error)?;
+            let staged =
+                staging.join(document.path.file_name().ok_or_else(|| Error::NoFileName {
+                    path: document.path.clone(),
+                })?);
+            fs::rename(&document.path, &staged).map_err(Error::io("quarantine", &document.path))?;
             staged_document = Some(staged);
         }
+
         let mut staged_sidecar = false;
         if let Some(sidecar) = document.sidecar_path() {
             if fs::symlink_metadata(&sidecar).is_ok() {
-                let staged = staging.join(
-                    sidecar
-                        .file_name()
-                        .ok_or_else(|| format!("{} has no file name", sidecar.display()))?,
-                );
-                if let Err(sidecar_error) = fs::rename(&sidecar, staged) {
+                let staged =
+                    staging.join(sidecar.file_name().ok_or_else(|| Error::NoFileName {
+                        path: sidecar.clone(),
+                    })?);
+                if let Err(source) = fs::rename(&sidecar, staged) {
                     let rollback = staged_document
                         .as_ref()
                         .map(|path| fs::rename(path, &document.path))
                         .transpose();
                     let _ = fs::remove_dir(&staging);
-                    return match rollback {
-                        Ok(_) => Err(format!(
-                            "could not quarantine {}: {sidecar_error}",
-                            sidecar.display()
-                        )),
-                        Err(rollback_error) => Err(format!(
-                            "could not quarantine {}: {sidecar_error}; document recovery is in {}: {rollback_error}",
-                            sidecar.display(),
-                            staging.display()
-                        )),
-                    };
+                    return Err(match rollback {
+                        Ok(_) => Error::io("quarantine", sidecar)(source),
+                        Err(rollback) => Error::QuarantineFailedAfterRollback {
+                            path: sidecar,
+                            source,
+                            staging,
+                            rollback,
+                        },
+                    });
                 }
                 staged_sidecar = true;
             }
         }
+
         let pending = document.pending_path();
         if pending.exists() {
-            let staged = staging.join(
-                pending
-                    .file_name()
-                    .ok_or_else(|| format!("{} has no file name", pending.display()))?,
-            );
-            fs::rename(&pending, staged)
-                .map_err(|err| format!("could not quarantine {}: {err}", pending.display()))?;
+            let staged = staging.join(pending.file_name().ok_or_else(|| Error::NoFileName {
+                path: pending.clone(),
+            })?);
+            fs::rename(&pending, staged).map_err(Error::io("quarantine", &pending))?;
             staged_sidecar = true;
         }
+
         if staged_document.is_none() && !staged_sidecar {
             let _ = fs::remove_dir(&staging);
-            return Err("no draft artifacts remain to preserve".into());
+            return Err(Error::NoDraftArtifacts);
         }
+
         Ok(staging)
     }
 
@@ -602,31 +718,32 @@ impl Wiki {
                 .is_some_and(|path| fs::symlink_metadata(path).is_ok())
     }
 
-    fn valid_documents(&self) -> Result<Vec<Document>, String> {
-        self.validate().map_err(|errors| errors.join("\n"))
+    fn valid_documents(&self) -> Result<Vec<Document>> {
+        self.validate().map_err(Error::Invalid)
     }
 }
 
-fn collect_documents(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+fn collect_documents(directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
     if !directory.exists() {
         return Ok(());
     }
-    for entry in fs::read_dir(directory).map_err(error)? {
-        let entry = entry.map_err(error)?;
+    for entry in fs::read_dir(directory).map_err(Error::io("read", directory))? {
+        let entry = entry.map_err(Error::io("read", directory))?;
         let path = entry.path();
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
+        let file_type = entry.file_type().map_err(Error::io("inspect", &path))?;
         if file_type.is_symlink() {
-            return Err(format!(
-                "symlinks are not allowed inside the wiki: {}",
-                path.display()
-            ));
+            return Err(Error::SymlinkInWiki { path });
         }
+
         if file_type.is_dir() {
             collect_documents(&path, output)?;
         } else if file_type.is_file() && Format::from_path(&path).is_some() {
@@ -636,25 +753,32 @@ fn collect_documents(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), 
     Ok(())
 }
 
-fn parse_markdown(path: &Path, raw: &str) -> Result<(Metadata, String), String> {
-    let rest = raw.strip_prefix("---\n").ok_or_else(|| {
-        format!(
-            "{} must begin with YAML frontmatter delimited by `---`",
-            path.display()
-        )
-    })?;
-    let (frontmatter, body) = rest
-        .split_once("\n---\n")
-        .ok_or_else(|| format!("{} has unterminated YAML frontmatter", path.display()))?;
-    let metadata = serde_yaml::from_str(frontmatter)
-        .map_err(|err| format!("invalid frontmatter {}: {err}", path.display()))?;
+fn parse_markdown(path: &Path, raw: &str) -> Result<(Metadata, String)> {
+    let rest = raw
+        .strip_prefix("---\n")
+        .ok_or_else(|| Error::MissingFrontmatter {
+            path: path.to_path_buf(),
+        })?;
+
+    let (frontmatter, body) =
+        rest.split_once("\n---\n")
+            .ok_or_else(|| Error::UnterminatedFrontmatter {
+                path: path.to_path_buf(),
+            })?;
+
+    let metadata =
+        serde_yaml::from_str(frontmatter).map_err(|source| Error::InvalidFrontmatter {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
     Ok((metadata, body.to_owned()))
 }
 
-fn write_template(path: &Path, format: Format, metadata: &Metadata) -> Result<String, String> {
+fn write_template(path: &Path, format: Format, metadata: &Metadata) -> Result<String> {
     let content = match format {
         Format::Markdown => {
-            let frontmatter = serde_yaml::to_string(metadata).map_err(error)?;
+            let frontmatter = serde_yaml::to_string(metadata)?;
             format!("---\n{frontmatter}---\n\n# {}\n\n", metadata.title)
         }
         Format::Text | Format::Html => {
@@ -673,13 +797,16 @@ fn write_template(path: &Path, format: Format, metadata: &Metadata) -> Result<St
             }
         }
     };
+
     let sidecar = if format == Format::Markdown {
         None
     } else {
-        Some(toml::to_string_pretty(metadata).map_err(error)?)
+        Some(toml::to_string_pretty(metadata)?)
     };
+
     let transaction = transaction_record(path, format)?;
-    let pending_content = toml::to_string_pretty(&transaction).map_err(error)?;
+    let pending_content = toml::to_string_pretty(&transaction)?;
+
     if let Some(sidecar) = &sidecar {
         let metadata_path = sidecar_path(path);
         let pending = pending_path(path);
@@ -695,161 +822,172 @@ fn write_template(path: &Path, format: Format, metadata: &Metadata) -> Result<St
             (path, content.as_bytes()),
         ])?;
     }
+
     Ok(content)
 }
 
-fn validate_metadata(document: &Document, root: &Path, errors: &mut Vec<String>) {
+fn validate_metadata(document: &Document, root: &Path) -> Vec<ValidationError> {
     let metadata = &document.metadata;
-    for (field, value, max_chars) in [
-        ("title", metadata.title.as_str(), MAX_TITLE_CHARS),
-        ("summary", metadata.summary.as_str(), MAX_SUMMARY_CHARS),
-        ("domain", metadata.domain.as_str(), MAX_IDENTIFIER_CHARS),
-        ("slug", metadata.slug.as_str(), MAX_IDENTIFIER_CHARS),
+    let path = &document.path;
+    let mut errors = Vec::new();
+
+    for (field, value, max) in [
+        (Field::Title, metadata.title.as_str(), MAX_TITLE_CHARS),
+        (Field::Summary, metadata.summary.as_str(), MAX_SUMMARY_CHARS),
+        (
+            Field::Domain,
+            metadata.domain.as_str(),
+            MAX_IDENTIFIER_CHARS,
+        ),
+        (Field::Slug, metadata.slug.as_str(), MAX_IDENTIFIER_CHARS),
     ] {
         if value.trim().is_empty() {
-            errors.push(format!(
-                "{} has an empty `{field}`",
-                document.path.display()
-            ));
+            errors.push(ValidationError::EmptyField {
+                path: path.clone(),
+                field,
+            });
         }
-        if value.chars().count() > max_chars {
-            errors.push(format!(
-                "{} has `{field}` longer than {max_chars} characters",
-                document.path.display()
-            ));
+        if value.chars().count() > max {
+            errors.push(ValidationError::FieldTooLong {
+                path: path.clone(),
+                field,
+                max,
+            });
         }
         if value.chars().any(char::is_control) {
-            errors.push(format!(
-                "{} has control characters in `{field}`",
-                document.path.display()
-            ));
+            errors.push(ValidationError::ControlCharacters {
+                path: path.clone(),
+                field,
+            });
         }
     }
+
     if metadata.tags.len() > MAX_TAGS {
-        errors.push(format!(
-            "{} has more than {MAX_TAGS} tags",
-            document.path.display()
-        ));
+        errors.push(ValidationError::TooManyTags {
+            path: path.clone(),
+            max: MAX_TAGS,
+        });
     }
+
     for tag in &metadata.tags {
         if tag.trim().is_empty() {
-            errors.push(format!("{} has an empty tag", document.path.display()));
+            errors.push(ValidationError::EmptyTag { path: path.clone() });
         }
         if tag.chars().count() > MAX_TAG_CHARS {
-            errors.push(format!(
-                "{} has a tag longer than {MAX_TAG_CHARS} characters",
-                document.path.display()
-            ));
+            errors.push(ValidationError::TagTooLong {
+                path: path.clone(),
+                max: MAX_TAG_CHARS,
+            });
         }
         if tag.chars().any(char::is_control) {
-            errors.push(format!(
-                "{} has control characters in a tag",
-                document.path.display()
-            ));
+            errors.push(ValidationError::TagControlCharacters { path: path.clone() });
         }
     }
+
     if slugify(&metadata.slug) != metadata.slug {
-        errors.push(format!(
-            "{} has invalid slug `{}`; use lowercase words separated by hyphens",
-            document.path.display(),
-            metadata.slug
-        ));
+        errors.push(ValidationError::InvalidSlug {
+            path: path.clone(),
+            slug: metadata.slug.clone(),
+        });
     }
     if slugify(&metadata.domain) != metadata.domain {
-        errors.push(format!(
-            "{} has invalid domain `{}`; use lowercase words separated by hyphens",
-            document.path.display(),
-            metadata.domain
-        ));
+        errors.push(ValidationError::InvalidDomain {
+            path: path.clone(),
+            domain: metadata.domain.clone(),
+        });
     }
+
     let expected = root
         .join(metadata.kind.directory())
         .join(&metadata.domain)
         .join(format!("{}.{}", metadata.slug, document.format.extension()));
-    if document.path != expected {
-        errors.push(format!(
-            "{} does not match its metadata; expected {}",
-            document.path.display(),
-            expected.display()
-        ));
+    if *path != expected {
+        errors.push(ValidationError::PathMismatch {
+            path: path.clone(),
+            expected,
+        });
     }
+
+    errors
 }
 
-fn ensure_directory(path: &Path) -> Result<(), String> {
+fn ensure_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(format!("directory cannot be a symlink: {}", path.display()))
-        }
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::DirectorySymlink {
+            path: path.to_path_buf(),
+        }),
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(format!("path is not a directory: {}", path.display())),
+        Ok(_) => Err(Error::NotADirectory {
+            path: path.to_path_buf(),
+        }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let parent = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-                .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+                .ok_or_else(|| Error::NoParentDirectory {
+                    path: path.to_path_buf(),
+                })?;
             ensure_directory(parent)?;
             match fs::create_dir(path) {
                 Ok(()) => sync_directory(parent),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     ensure_directory(path)
                 }
-                Err(err) => Err(format!("could not create {}: {err}", path.display())),
+                Err(err) => Err(Error::io("create", path)(err)),
             }
         }
-        Err(err) => Err(format!("could not inspect {}: {err}", path.display())),
+        Err(err) => Err(Error::io("inspect", path)(err)),
     }
 }
 
-fn ensure_existing_directory(path: &Path) -> Result<(), String> {
+fn ensure_existing_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "wiki directory cannot be a symlink: {}",
-            path.display()
-        )),
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::WikiDirectorySymlink {
+            path: path.to_path_buf(),
+        }),
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(format!("wiki path is not a directory: {}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(format!(
-            "wiki is not initialized at {}; run `lore init {}`",
-            path.display(),
-            path.display()
-        )),
-        Err(err) => Err(format!("could not inspect {}: {err}", path.display())),
+        Ok(_) => Err(Error::WikiPathNotDirectory {
+            path: path.to_path_buf(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(Error::WikiNotInitialized {
+            path: path.to_path_buf(),
+        }),
+        Err(err) => Err(Error::io("inspect", path)(err)),
     }
 }
 
-fn validate_marker(path: &Path) -> Result<(), String> {
+fn validate_marker(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!(
-                "wiki marker is missing at {}; run `lore init`",
-                path.display()
-            ));
+            return Err(Error::MarkerMissing {
+                path: path.to_path_buf(),
+            });
         }
-        Err(err) => {
-            return Err(format!(
-                "could not inspect wiki marker {}; repair its permissions: {err}",
-                path.display()
-            ));
+        Err(source) => {
+            return Err(Error::MarkerInspect {
+                path: path.to_path_buf(),
+                source,
+            });
         }
         Ok(_) => {}
     }
-    let repair = format!("move {} aside, then run `lore init`", path.display());
-    let raw = read_regular_file(path).map_err(|err| {
-        format!(
-            "could not read wiki marker {}: {err}; {repair}",
-            path.display()
-        )
+
+    let raw = read_regular_file(path).map_err(|source| Error::MarkerRead {
+        path: path.to_path_buf(),
+        source: Box::new(source),
     })?;
-    let marker: Marker = toml::from_str(&raw)
-        .map_err(|err| format!("malformed wiki marker {}: {err}; {repair}", path.display()))?;
+    let marker: Marker = toml::from_str(&raw).map_err(|source| Error::MarkerMalformed {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
     if marker.version == MARKER_VERSION {
         Ok(())
     } else {
-        Err(format!(
-            "unsupported wiki marker version {} in {}; install a compatible lore version",
-            marker.version,
-            path.display()
-        ))
+        Err(Error::MarkerVersion {
+            version: marker.version,
+            path: path.to_path_buf(),
+        })
     }
 }
 
@@ -857,53 +995,54 @@ fn recover_interrupted_writes(
     root: &Path,
     directory: &Path,
     cleanup_artifacts: bool,
-) -> Result<(), String> {
+) -> Result<()> {
     let committed: Vec<_> = fs::read_dir(directory)
-        .map_err(error)?
-        .filter_map(Result::ok)
+        .map_err(Error::io("read", directory))?
+        .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             transaction_slug(&name, COMMITTED_SUFFIX).map(|slug| (entry.path(), slug.to_owned()))
         })
         .collect();
+
     for (marker, slug) in committed {
         recover_committed_document(directory, &marker, &slug)?;
     }
 
     let pending: Vec<_> = fs::read_dir(directory)
-        .map_err(error)?
-        .filter_map(Result::ok)
+        .map_err(Error::io("read", directory))?
+        .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             transaction_slug(&name, PENDING_SUFFIX).map(|slug| (entry.path(), slug.to_owned()))
         })
         .collect();
+
     for (marker, slug) in pending {
         recover_pending_document(root, directory, &marker, &slug)?;
     }
 
-    for entry in fs::read_dir(directory).map_err(error)? {
-        let entry = entry.map_err(error)?;
+    for entry in fs::read_dir(directory).map_err(Error::io("read", directory))? {
+        let entry = entry.map_err(Error::io("read", directory))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
+        let file_type = entry.file_type().map_err(Error::io("inspect", &path))?;
         if file_type.is_dir() {
             if !name.starts_with('.') {
                 recover_interrupted_writes(root, &path, cleanup_artifacts)?;
             }
             continue;
         }
+
         if !cleanup_artifacts {
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
+
         if is_write_temporary(&name) {
-            fs::remove_file(&path)
-                .map_err(|err| format!("could not remove {}: {err}", path.display()))?;
+            fs::remove_file(&path).map_err(Error::io("remove", &path))?;
             continue;
         }
         if name != MARKER_NAME && name.starts_with('.') && name.ends_with(".lore.toml") {
@@ -915,16 +1054,17 @@ fn recover_interrupted_writes(
                 .iter()
                 .any(|extension| directory.join(format!("{slug}.{extension}")).is_file());
             if !has_document {
-                fs::remove_file(&path)
-                    .map_err(|err| format!("could not remove {}: {err}", path.display()))?;
+                fs::remove_file(&path).map_err(Error::io("remove", &path))?;
             }
             continue;
         }
+
         if matches!(Format::from_path(&path), Some(Format::Text | Format::Html))
             && !sidecar_path(&path).is_file()
         {
             let drafts = root.join(".lore-drafts");
             ensure_directory(&drafts)?;
+
             let slug = path
                 .file_stem()
                 .map(|value| value.to_string_lossy())
@@ -932,10 +1072,9 @@ fn recover_interrupted_writes(
             let staging = create_staging_directory(&drafts, &slug)?;
             let recovered = staging.join(
                 path.file_name()
-                    .ok_or_else(|| format!("{} has no file name", path.display()))?,
+                    .ok_or_else(|| Error::NoFileName { path: path.clone() })?,
             );
-            fs::rename(&path, &recovered)
-                .map_err(|err| format!("could not recover {}: {err}", path.display()))?;
+            fs::rename(&path, &recovered).map_err(Error::io("recover", &path))?;
             sync_directory(directory)?;
             sync_directory(&staging)?;
         }
@@ -947,7 +1086,7 @@ fn transaction_slug<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     name.strip_prefix('.')?.strip_suffix(suffix)
 }
 
-fn recover_committed_document(directory: &Path, marker: &Path, slug: &str) -> Result<(), String> {
+fn recover_committed_document(directory: &Path, marker: &Path, slug: &str) -> Result<()> {
     let record = read_transaction_record(marker)?;
     if transaction_slug(
         &marker
@@ -957,20 +1096,21 @@ fn recover_committed_document(directory: &Path, marker: &Path, slug: &str) -> Re
         COMMITTED_SUFFIX,
     ) != Some(slug)
     {
-        return Err(format!(
-            "commit marker slug mismatch in {}",
-            marker.display()
-        ));
+        return Err(Error::CommitMarkerMismatch {
+            path: marker.to_path_buf(),
+        });
     }
+
     sync_transaction_artifacts(directory, &record)?;
+
     let pending = directory.join(format!(".{slug}{PENDING_SUFFIX}"));
     if pending.exists() {
-        fs::remove_file(&pending)
-            .map_err(|err| format!("could not remove {}: {err}", pending.display()))?;
+        fs::remove_file(&pending).map_err(Error::io("remove", &pending))?;
         sync_directory(directory)?;
     }
-    fs::remove_file(marker)
-        .map_err(|err| format!("could not remove {}: {err}", marker.display()))?;
+
+    fs::remove_file(marker).map_err(Error::io("remove", marker))?;
+
     sync_directory(directory)
 }
 
@@ -979,7 +1119,7 @@ fn recover_pending_document(
     directory: &Path,
     marker: &Path,
     slug: &str,
-) -> Result<(), String> {
+) -> Result<()> {
     let record = read_transaction_record(marker)?;
     if transaction_slug(
         &marker
@@ -989,47 +1129,48 @@ fn recover_pending_document(
         PENDING_SUFFIX,
     ) != Some(slug)
     {
-        return Err(format!(
-            "pending marker slug mismatch in {}",
-            marker.display()
-        ));
+        return Err(Error::PendingMarkerMismatch {
+            path: marker.to_path_buf(),
+        });
     }
+
     let drafts = root.join(".lore-drafts");
     ensure_directory(&drafts)?;
     let staging = drafts.join(format!("pending-{}", record.id));
     ensure_directory(&staging)?;
+
     let mut artifact_names = vec![record.primary.clone()];
     if let Some(sidecar) = &record.sidecar {
         artifact_names.push(sidecar.clone());
     }
+
     for name in artifact_names {
         move_or_resume(&directory.join(&name), &staging.join(&name))?;
     }
+
     sync_directory(directory)?;
     sync_directory(&staging)?;
-    let recovered_marker = staging.join(
-        marker
-            .file_name()
-            .ok_or_else(|| format!("{} has no file name", marker.display()))?,
-    );
+
+    let recovered_marker = staging.join(marker.file_name().ok_or_else(|| Error::NoFileName {
+        path: marker.to_path_buf(),
+    })?);
     move_or_resume(marker, &recovered_marker)?;
+
     sync_directory(directory)?;
     sync_directory(&staging)
 }
 
-fn move_or_resume(source: &Path, destination: &Path) -> Result<(), String> {
+fn move_or_resume(source: &Path, destination: &Path) -> Result<()> {
     match (
         fs::symlink_metadata(source).is_ok(),
         fs::symlink_metadata(destination).is_ok(),
     ) {
-        (true, false) => fs::rename(source, destination)
-            .map_err(|err| format!("could not recover {}: {err}", source.display())),
+        (true, false) => fs::rename(source, destination).map_err(Error::io("recover", source)),
         (false, true) | (false, false) => Ok(()),
-        (true, true) => Err(format!(
-            "recovery found both {} and {}",
-            source.display(),
-            destination.display()
-        )),
+        (true, true) => Err(Error::RecoveryConflict {
+            source_path: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+        }),
     }
 }
 
@@ -1043,6 +1184,7 @@ fn is_write_temporary(name: &str) -> bool {
     if target.len() <= 1 {
         return false;
     }
+
     let mut identifiers = suffix.split('-');
     matches!(
         (identifiers.next(), identifiers.next(), identifiers.next()),
@@ -1054,42 +1196,42 @@ fn is_write_temporary(name: &str) -> bool {
     )
 }
 
-fn read_regular_file(path: &Path) -> Result<String, String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
+fn read_regular_file(path: &Path) -> Result<String> {
+    let metadata = fs::symlink_metadata(path).map_err(Error::io("inspect", path))?;
     if metadata.file_type().is_symlink() {
-        return Err(format!(
-            "symlinks are not allowed inside the wiki: {}",
-            path.display()
-        ));
+        return Err(Error::SymlinkInWiki {
+            path: path.to_path_buf(),
+        });
     }
     if !metadata.is_file() {
-        return Err(format!("path is not a regular file: {}", path.display()));
+        return Err(Error::NotARegularFile {
+            path: path.to_path_buf(),
+        });
     }
     if metadata.len() > MAX_DOCUMENT_BYTES {
-        return Err(format!(
-            "{} exceeds the {} MiB document limit",
-            path.display(),
-            MAX_DOCUMENT_BYTES / 1024 / 1024
-        ));
+        return Err(Error::DocumentTooLarge {
+            path: path.to_path_buf(),
+            limit_mib: MAX_DOCUMENT_BYTES / 1024 / 1024,
+        });
     }
-    fs::read_to_string(path).map_err(|err| format!("could not read {}: {err}", path.display()))
+
+    fs::read_to_string(path).map_err(Error::io("read", path))
 }
 
-fn ensure_within(root: &Path, path: &Path) -> Result<(), String> {
-    let canonical_root = fs::canonicalize(root).map_err(error)?;
-    let canonical_path = fs::canonicalize(path).map_err(error)?;
+fn ensure_within(root: &Path, path: &Path) -> Result<()> {
+    let canonical_root = fs::canonicalize(root).map_err(Error::io("resolve", root))?;
+    let canonical_path = fs::canonicalize(path).map_err(Error::io("resolve", path))?;
+
     if canonical_path.starts_with(&canonical_root) {
         Ok(())
     } else {
-        Err(format!(
-            "path escapes wiki root: {}",
-            canonical_path.display()
-        ))
+        Err(Error::PathEscapesRoot {
+            path: canonical_path,
+        })
     }
 }
 
-fn write_artifacts(artifacts: &[(&Path, &[u8])]) -> Result<(), String> {
+fn write_artifacts(artifacts: &[(&Path, &[u8])]) -> Result<()> {
     let mut parents: Vec<_> = artifacts
         .iter()
         .filter_map(|(path, _)| path.parent().map(Path::to_path_buf))
@@ -1118,11 +1260,14 @@ fn write_artifacts(artifacts: &[(&Path, &[u8])]) -> Result<(), String> {
             for path in temporary_files {
                 let _ = fs::remove_file(path);
             }
-            return Err(format!("{} already exists", target.display()));
+            return Err(Error::AlreadyExists {
+                path: target.to_path_buf(),
+            });
         }
     }
 
     let mut published = Vec::with_capacity(artifacts.len());
+
     for ((target, _), temporary) in artifacts.iter().zip(&temporary_files) {
         if let Err(err) = fs::rename(temporary, target) {
             for path in published {
@@ -1131,55 +1276,63 @@ fn write_artifacts(artifacts: &[(&Path, &[u8])]) -> Result<(), String> {
             for path in temporary_files {
                 let _ = fs::remove_file(path);
             }
-            return Err(format!("could not publish {}: {err}", target.display()));
+            return Err(Error::io("publish", *target)(err));
         }
         published.push(*target);
     }
+
     for path in temporary_files {
         let _ = fs::remove_file(path);
     }
+
     for parent in &parents {
         if let Err(sync_error) = sync_directory(parent) {
             let mut rollback_errors = Vec::new();
+
             for target in published.iter().rev() {
                 if let Err(err) = fs::remove_file(target) {
                     rollback_errors.push(format!("could not remove {}: {err}", target.display()));
                 }
             }
+
             for directory in &parents {
                 let _ = sync_directory(directory);
             }
-            return if rollback_errors.is_empty() {
-                Err(format!(
-                    "could not durably publish documents in {}: {sync_error}; publication was rolled back",
-                    parent.display()
-                ))
+
+            return Err(if rollback_errors.is_empty() {
+                Error::PublishRolledBack {
+                    path: parent.clone(),
+                    source: Box::new(sync_error),
+                }
             } else {
-                Err(format!(
-                    "could not durably publish documents in {}: {sync_error}; rollback was incomplete: {}",
-                    parent.display(),
-                    rollback_errors.join("; ")
-                ))
-            };
+                Error::PublishRollbackIncomplete {
+                    path: parent.clone(),
+                    source: Box::new(sync_error),
+                    failures: rollback_errors,
+                }
+            });
         }
     }
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<(), String> {
+fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
-        .map_err(|err| format!("could not sync directory {}: {err}", path.display()))
+        .map_err(Error::io("sync directory", path))
 }
 
-fn write_temporary_file(target: &Path, content: &[u8]) -> Result<PathBuf, String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+fn write_temporary_file(target: &Path, content: &[u8]) -> Result<PathBuf> {
+    let parent = target.parent().ok_or_else(|| Error::NoParentDirectory {
+        path: target.to_path_buf(),
+    })?;
     let name = target
         .file_name()
-        .ok_or_else(|| format!("{} has no file name", target.display()))?
+        .ok_or_else(|| Error::NoFileName {
+            path: target.to_path_buf(),
+        })?
         .to_string_lossy();
+
     for _ in 0..100 {
         let sequence = NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(
@@ -1193,38 +1346,27 @@ fn write_temporary_file(target: &Path, content: &[u8]) -> Result<PathBuf, String
         {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(format!(
-                    "could not create temporary file {}: {err}",
-                    temporary.display()
-                ));
-            }
+            Err(err) => return Err(Error::io("create temporary file", temporary)(err)),
         };
         if let Err(err) = file.write_all(content) {
             drop(file);
             let _ = fs::remove_file(&temporary);
-            return Err(format!(
-                "could not write temporary file {}: {err}",
-                temporary.display()
-            ));
+            return Err(Error::io("write temporary file", temporary)(err));
         }
         if let Err(err) = file.sync_all() {
             drop(file);
             let _ = fs::remove_file(&temporary);
-            return Err(format!(
-                "could not sync temporary file {}: {err}",
-                temporary.display()
-            ));
+            return Err(Error::io("sync temporary file", temporary)(err));
         }
         return Ok(temporary);
     }
-    Err(format!(
-        "could not allocate a temporary file for {}",
-        target.display()
-    ))
+
+    Err(Error::TemporaryFileExhausted {
+        path: target.to_path_buf(),
+    })
 }
 
-fn create_staging_directory(parent: &Path, slug: &str) -> Result<PathBuf, String> {
+fn create_staging_directory(parent: &Path, slug: &str) -> Result<PathBuf> {
     for _ in 0..100 {
         let sequence = NEXT_STAGING_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(
@@ -1237,13 +1379,12 @@ fn create_staging_directory(parent: &Path, slug: &str) -> Result<PathBuf, String
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("could not create {}: {err}", path.display())),
+            Err(err) => return Err(Error::io("create", path)(err)),
         }
     }
-    Err(format!(
-        "could not allocate a deletion staging directory in {}",
-        parent.display()
-    ))
+    Err(Error::StagingExhausted {
+        path: parent.to_path_buf(),
+    })
 }
 
 fn sidecar_path(path: &Path) -> PathBuf {
@@ -1270,10 +1411,12 @@ fn committed_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}{COMMITTED_SUFFIX}"))
 }
 
-fn transaction_record(path: &Path, format: Format) -> Result<TransactionRecord, String> {
+fn transaction_record(path: &Path, format: Format) -> Result<TransactionRecord> {
     let primary = path
         .file_name()
-        .ok_or_else(|| format!("{} has no file name", path.display()))?
+        .ok_or_else(|| Error::NoFileName {
+            path: path.to_path_buf(),
+        })?
         .to_string_lossy()
         .into_owned();
     let sidecar = (format != Format::Markdown).then(|| {
@@ -1291,30 +1434,38 @@ fn transaction_record(path: &Path, format: Format) -> Result<TransactionRecord, 
     })
 }
 
-fn read_transaction_record(path: &Path) -> Result<TransactionRecord, String> {
+fn read_transaction_record(path: &Path) -> Result<TransactionRecord> {
     let raw = read_regular_file(path)?;
-    let record: TransactionRecord = toml::from_str(&raw)
-        .map_err(|err| format!("invalid transaction marker {}: {err}", path.display()))?;
+    let record: TransactionRecord =
+        toml::from_str(&raw).map_err(|source| Error::TransactionMarker {
+            path: path.to_path_buf(),
+            source,
+        })?;
     validate_transaction_record(path, &record)?;
     Ok(record)
 }
 
-fn validate_transaction_record(path: &Path, record: &TransactionRecord) -> Result<(), String> {
+fn validate_transaction_record(path: &Path, record: &TransactionRecord) -> Result<()> {
     if record.version != TRANSACTION_VERSION {
-        return Err(format!(
-            "unsupported transaction marker version {} in {}",
-            record.version,
-            path.display()
-        ));
+        return Err(Error::TransactionVersion {
+            version: record.version,
+            path: path.to_path_buf(),
+        });
     }
     let valid_id = record.id.len() == 32 && record.id.bytes().all(|byte| byte.is_ascii_hexdigit());
     if !valid_id {
-        return Err(format!("invalid transaction id in {}", path.display()));
+        return Err(Error::TransactionId {
+            path: path.to_path_buf(),
+        });
     }
+
     let primary = Path::new(&record.primary);
     if primary.file_name() != Some(primary.as_os_str()) || Format::from_path(primary).is_none() {
-        return Err(format!("invalid primary path in {}", path.display()));
+        return Err(Error::TransactionPrimary {
+            path: path.to_path_buf(),
+        });
     }
+
     let slug = primary
         .file_stem()
         .map(|value| value.to_string_lossy())
@@ -1330,24 +1481,28 @@ fn validate_transaction_record(path: &Path, record: &TransactionRecord) -> Resul
                 .or_else(|| name.strip_suffix(COMMITTED_SUFFIX))
         })
         .unwrap_or("");
+
     if slug != marker_slug {
-        return Err(format!("transaction slug mismatch in {}", path.display()));
+        return Err(Error::TransactionSlugMismatch {
+            path: path.to_path_buf(),
+        });
     }
+
     let expected_sidecar = match Format::from_path(primary) {
         Some(Format::Text | Format::Html) => Some(format!(".{slug}.lore.toml")),
         Some(Format::Markdown) => None,
         None => unreachable!(),
     };
     if record.sidecar != expected_sidecar {
-        return Err(format!(
-            "transaction sidecar mismatch in {}",
-            path.display()
-        ));
+        return Err(Error::TransactionSidecarMismatch {
+            path: path.to_path_buf(),
+        });
     }
+
     Ok(())
 }
 
-fn sync_transaction_artifacts(directory: &Path, record: &TransactionRecord) -> Result<(), String> {
+fn sync_transaction_artifacts(directory: &Path, record: &TransactionRecord) -> Result<()> {
     sync_regular_file(&directory.join(&record.primary))?;
     if let Some(sidecar) = &record.sidecar {
         sync_regular_file(&directory.join(sidecar))?;
@@ -1355,20 +1510,23 @@ fn sync_transaction_artifacts(directory: &Path, record: &TransactionRecord) -> R
     Ok(())
 }
 
-fn sync_regular_file(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
+fn sync_regular_file(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).map_err(Error::io("inspect", path))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!("path is not a regular file: {}", path.display()));
+        return Err(Error::NotARegularFile {
+            path: path.to_path_buf(),
+        });
     }
+
     File::open(path)
         .and_then(|file| file.sync_all())
-        .map_err(|err| format!("could not sync {}: {err}", path.display()))
+        .map_err(Error::io("sync", path))
 }
 
 pub fn slugify(value: &str) -> String {
     let mut output = String::new();
     let mut separator = false;
+
     for character in value.trim().to_lowercase().chars() {
         if character.is_alphanumeric() {
             if separator && !output.is_empty() {
@@ -1380,12 +1538,14 @@ pub fn slugify(value: &str) -> String {
             separator = true;
         }
     }
+
     output
 }
 
 fn wiki_links(content: &str) -> Vec<String> {
     let mut links = Vec::new();
     let mut remaining = content;
+
     while let Some(start) = remaining.find("[[") {
         remaining = &remaining[start + 2..];
         let Some(end) = remaining.find("]]") else {
@@ -1397,6 +1557,7 @@ fn wiki_links(content: &str) -> Vec<String> {
         }
         remaining = &remaining[end + 2..];
     }
+
     links
 }
 
@@ -1406,10 +1567,6 @@ fn escape_html(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-fn error(error: impl std::fmt::Display) -> String {
-    error.to_string()
 }
 
 #[cfg(test)]
@@ -1425,6 +1582,88 @@ mod tests {
         let wiki = Wiki::new(root);
         wiki.initialize().unwrap();
         wiki
+    }
+
+    fn valid_document(wiki: &Wiki, title: &str, kind: Kind, domain: &str) -> Document {
+        let document = wiki
+            .create_template(title, kind, domain, Format::Markdown)
+            .unwrap();
+        let content = fs::read_to_string(&document.path)
+            .unwrap()
+            .replace("summary: ''", "summary: Valid summary");
+        fs::write(&document.path, content).unwrap();
+        document
+    }
+
+    #[test]
+    fn one_unparsable_document_does_not_hide_the_others() {
+        let wiki = wiki();
+        valid_document(&wiki, "Deep Modules", Kind::Principle, "architecture");
+        let broken = wiki.root().join("principles/architecture/broken.md");
+        fs::write(&broken, "no frontmatter here\n").unwrap();
+
+        let (documents, warnings) = wiki.readable_documents().unwrap();
+        assert_eq!(
+            documents
+                .iter()
+                .map(|document| document.metadata.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["deep-modules"]
+        );
+        assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("broken.md"))));
+        assert!(wiki.validate().is_err());
+        fs::remove_dir_all(wiki.root()).unwrap();
+    }
+
+    #[test]
+    fn validation_reports_every_unreadable_document() {
+        let wiki = wiki();
+        for name in ["first.md", "second.md"] {
+            fs::write(
+                wiki.root().join("principles").join(name),
+                "no frontmatter\n",
+            )
+            .unwrap();
+        }
+
+        let errors = wiki.validate().unwrap_err();
+        assert!(errors.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("first.md"))));
+        assert!(errors.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("second.md"))));
+        fs::remove_dir_all(wiki.root()).unwrap();
+    }
+
+    #[test]
+    fn readable_lookup_survives_an_unrelated_broken_document() {
+        let wiki = wiki();
+        valid_document(&wiki, "Typed Errors", Kind::Principle, "rust");
+        fs::write(
+            wiki.root().join("principles/rust/broken.md"),
+            "no frontmatter\n",
+        )
+        .unwrap();
+
+        assert!(wiki.find("typed-errors").is_err());
+        let (document, warnings) = wiki.find_readable("typed-errors").unwrap();
+        assert_eq!(document.metadata.slug, "typed-errors");
+        assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable(Error::MissingFrontmatter { path }) if path.ends_with("broken.md"))));
+        fs::remove_dir_all(wiki.root()).unwrap();
+    }
+
+    #[test]
+    fn readable_lookup_still_rejects_ambiguous_slugs() {
+        let wiki = wiki();
+        valid_document(&wiki, "Typed Errors", Kind::Principle, "rust");
+        let directory = wiki.root().join("principles/rust");
+        fs::write(directory.join("typed-errors.txt"), "Typed Errors\n").unwrap();
+        fs::write(
+            directory.join(".typed-errors.lore.toml"),
+            "title = \"Typed Errors\"\nsummary = \"Duplicate\"\ntags = []\nkind = \"principle\"\ndomain = \"rust\"\nslug = \"typed-errors\"\n",
+        )
+        .unwrap();
+
+        let error = wiki.find_readable("typed-errors").unwrap_err();
+        assert!(matches!(error, Error::AmbiguousSlug { slug } if slug == "typed-errors"));
+        fs::remove_dir_all(wiki.root()).unwrap();
     }
 
     #[test]
@@ -1475,9 +1714,10 @@ mod tests {
             + "See [[missing-document]].\n";
         fs::write(&document.path, content).unwrap();
         let errors = wiki.validate().unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|message| message.contains("unknown slug")));
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::UnknownLink { slug, .. } if slug == "missing-document"
+        )));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
 
@@ -1510,7 +1750,11 @@ mod tests {
         fs::write(&source.path, content).unwrap();
 
         let error = wiki.remove("deep-modules").unwrap_err();
-        assert!(error.contains("module-recipe"));
+        assert!(matches!(
+            error,
+            Error::LinkedFrom { ref slug, ref sources }
+                if slug == "deep-modules" && sources == &["module-recipe"]
+        ));
         assert!(target.path.exists());
         fs::remove_dir_all(wiki.root()).unwrap();
     }
@@ -1556,7 +1800,14 @@ mod tests {
         fs::write(&second.path, duplicate).unwrap();
 
         let error = wiki.find("first").unwrap_err();
-        assert!(error.contains("duplicate slug `first`"));
+        assert!(matches!(
+            error,
+            Error::Invalid(ref errors)
+                if errors.iter().any(|error| matches!(
+                    error,
+                    ValidationError::DuplicateSlug { slug, .. } if slug == "first"
+                ))
+        ));
         assert!(wiki.remove("first").is_err());
         assert!(first.path.exists());
         assert!(second.path.exists());
@@ -1589,9 +1840,13 @@ mod tests {
         fs::write(&document.path, content).unwrap();
 
         let errors = wiki.validate().unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|message| message.contains("control characters in `title`")));
+        assert!(errors.iter().any(|error| matches!(
+            error,
+            ValidationError::ControlCharacters {
+                field: Field::Title,
+                ..
+            }
+        )));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
 
@@ -1608,7 +1863,8 @@ mod tests {
         let error = wiki
             .create_template("Secrets", Kind::Principle, "security", Format::Markdown)
             .unwrap_err();
-        assert!(error.contains("symlink"));
+        // the slug-uniqueness walk reaches the symlink before `ensure_directory` does
+        assert!(matches!(error, Error::SymlinkInWiki { ref path } if path.ends_with("security")));
         assert!(fs::read_dir(&outside).unwrap().next().is_none());
         fs::remove_dir_all(wiki.root()).unwrap();
         fs::remove_dir_all(outside).unwrap();
@@ -1624,7 +1880,7 @@ mod tests {
         let wiki = Wiki::new(root.clone());
 
         let error = wiki.open().unwrap_err();
-        assert!(error.contains("not initialized"));
+        assert!(matches!(error, Error::WikiNotInitialized { .. }));
         assert!(!root.exists());
     }
 
@@ -1768,7 +2024,9 @@ mod tests {
         fs::write(&marker, "not valid toml = [").unwrap();
 
         let error = wiki.open().unwrap_err();
-        assert!(error.contains("move"));
+        assert!(matches!(error, Error::MarkerMalformed { .. }));
+        // the message must still name the repair path
+        assert!(error.to_string().contains("aside, then run `lore init`"));
         fs::remove_file(&marker).unwrap();
         wiki.initialize().unwrap();
         wiki.open().unwrap();
@@ -1803,7 +2061,11 @@ mod tests {
         file.set_len(MAX_DOCUMENT_BYTES + 1).unwrap();
 
         let error = wiki.documents().unwrap_err();
-        assert!(error.contains("document limit"));
+        assert!(matches!(
+            error,
+            Error::Invalid(ref errors)
+                if matches!(errors.as_slice(), [ValidationError::Unreadable(Error::DocumentTooLarge { .. })])
+        ));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
 
@@ -1828,7 +2090,7 @@ mod tests {
         }
 
         let error = wiki.documents().unwrap_err();
-        assert!(error.contains("indexing limit"));
+        assert!(matches!(error, Error::WikiTooLarge { .. }));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
 

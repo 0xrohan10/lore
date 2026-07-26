@@ -1,3 +1,4 @@
+use crate::error::{Error, Result};
 use crate::model::Document;
 use crate::search;
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -10,19 +11,22 @@ use crossterm::terminal::{
 };
 use std::io::{self, Write};
 
-pub fn pick(documents: &[Document], initial_query: &str) -> Result<Option<String>, String> {
+pub fn pick(documents: &[Document], initial_query: &str) -> Result<Option<String>> {
     let _terminal = Terminal::enter()?;
     let mut query = initial_query.to_owned();
     let mut selected = 0usize;
+
     loop {
         let height = terminal::size().map(|(_, height)| height).unwrap_or(24);
         let limit = height.saturating_sub(6).max(1) as usize;
         let hits = search::search(documents, &query, limit);
         selected = selected.min(hits.len().saturating_sub(1));
         render(&query, &hits, selected)?;
-        let Event::Key(key) = event::read().map_err(error)? else {
+
+        let Event::Key(key) = event::read().map_err(Error::Terminal)? else {
             continue;
         };
+
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => return Ok(None),
@@ -40,6 +44,7 @@ pub fn pick(documents: &[Document], initial_query: &str) -> Result<Option<String
             }
             continue;
         }
+
         match key.code {
             KeyCode::Esc => return Ok(None),
             KeyCode::Enter => {
@@ -64,7 +69,7 @@ pub fn pick(documents: &[Document], initial_query: &str) -> Result<Option<String
     }
 }
 
-fn render(query: &str, hits: &[search::SearchHit<'_>], selected: usize) -> Result<(), String> {
+fn render(query: &str, hits: &[search::SearchHit<'_>], selected: usize) -> Result<()> {
     let mut output = io::stdout();
     execute!(
         output,
@@ -78,15 +83,18 @@ fn render(query: &str, hits: &[search::SearchHit<'_>], selected: usize) -> Resul
             crate::escape_terminal_controls(query)
         ))
     )
-    .map_err(error)?;
+    .map_err(Error::Terminal)?;
+
     if hits.is_empty() {
-        execute!(output, Print("  No matching documents\n")).map_err(error)?;
+        execute!(output, Print("  No matching documents\n")).map_err(Error::Terminal)?;
     }
+
     for (index, hit) in hits.iter().enumerate() {
         let marker = if index == selected { "→" } else { " " };
         if index == selected {
-            execute!(output, SetAttribute(Attribute::Reverse)).map_err(error)?;
+            execute!(output, SetAttribute(Attribute::Reverse)).map_err(Error::Terminal)?;
         }
+
         execute!(
             output,
             Print(format!(
@@ -97,20 +105,22 @@ fn render(query: &str, hits: &[search::SearchHit<'_>], selected: usize) -> Resul
             )),
             SetAttribute(Attribute::Reset)
         )
-        .map_err(error)?;
+        .map_err(Error::Terminal)?;
     }
-    execute!(output, Print("\n↑↓ navigate  Enter open  Esc cancel")).map_err(error)?;
-    output.flush().map_err(error)
+
+    execute!(output, Print("\n↑↓ navigate  Enter open  Esc cancel")).map_err(Error::Terminal)?;
+    output.flush().map_err(Error::Terminal)
 }
 
 struct Terminal;
 
 impl Terminal {
-    fn enter() -> Result<Self, String> {
-        enable_raw_mode().map_err(error)?;
+    fn enter() -> Result<Self> {
+        enable_raw_mode().map_err(Error::Terminal)?;
+
         if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, Hide) {
             let _ = disable_raw_mode();
-            return Err(err.to_string());
+            return Err(Error::Terminal(err));
         }
         Ok(Self)
     }
@@ -121,8 +131,4 @@ impl Drop for Terminal {
         let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
         let _ = disable_raw_mode();
     }
-}
-
-fn error(error: impl std::fmt::Display) -> String {
-    error.to_string()
 }

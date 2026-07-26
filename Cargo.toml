@@ -12,6 +12,7 @@ fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 shell-words = "1"
+thiserror = "2"
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 

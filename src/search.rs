@@ -13,34 +13,34 @@ pub fn search<'a>(documents: &'a [Document], query: &str, limit: usize) -> Vec<S
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    let mut hits: Vec<_> = documents
+    let mut ranked: Vec<_> = documents
         .iter()
         .filter_map(|document| {
             let score = score(document, query, &terms);
-            (terms.is_empty() || score > 0.0).then(|| SearchHit {
-                document,
-                score,
-                excerpt: excerpt(document, &terms, 640),
-            })
+            (terms.is_empty() || score > 0.0).then_some((document, score))
         })
         .collect();
-    hits.sort_by(|left, right| {
-        right.score.total_cmp(&left.score).then_with(|| {
-            left.document
-                .metadata
+
+    ranked.sort_by(|(left, left_score), (right, right_score)| {
+        right_score.total_cmp(left_score).then_with(|| {
+            left.metadata
                 .title
-                .cmp(&right.document.metadata.title)
-                .then_with(|| {
-                    left.document
-                        .metadata
-                        .slug
-                        .cmp(&right.document.metadata.slug)
-                })
-                .then_with(|| left.document.path.cmp(&right.document.path))
+                .cmp(&right.metadata.title)
+                .then_with(|| left.metadata.slug.cmp(&right.metadata.slug))
+                .then_with(|| left.path.cmp(&right.path))
         })
     });
-    hits.truncate(limit);
-    hits
+    // Excerpts are only built for the results that survive `limit`; generating one per
+    // scored document made every keystroke in the picker O(corpus).
+    ranked.truncate(limit);
+    ranked
+        .into_iter()
+        .map(|(document, score)| SearchHit {
+            document,
+            score,
+            excerpt: excerpt(document, &terms, 640),
+        })
+        .collect()
 }
 
 fn score(document: &Document, query: &str, terms: &[String]) -> f64 {
@@ -53,13 +53,14 @@ fn score(document: &Document, query: &str, terms: &[String]) -> f64 {
     let tags = document.metadata.tags.join(" ").to_lowercase();
     let content = searchable_content(document);
     let query = query.to_lowercase();
-    let mut score = 0.0;
 
+    let mut score = 0.0;
     if title == query || slug == query {
         score += 100.0;
     }
     score += fuzzy_score(&title, &query).unwrap_or(0.0) * 8.0;
     score += fuzzy_score(&slug, &query).unwrap_or(0.0) * 7.0;
+
     for term in terms {
         score += occurrences(&title, term) as f64 * 12.0;
         score += occurrences(&slug, term) as f64 * 10.0;
@@ -106,6 +107,7 @@ fn fuzzy_score(text: &str, query: &str) -> Option<f64> {
         }
         last = Some(index);
     }
+
     Some(score / text.chars().count().max(1) as f64)
 }
 
@@ -124,6 +126,7 @@ fn excerpt(document: &Document, terms: &[String], max_chars: usize) -> String {
         .map(str::trim)
         .filter(|line| !line.is_empty() && *line != "---")
         .collect();
+
     let best = lines
         .iter()
         .position(|line| {
@@ -131,6 +134,7 @@ fn excerpt(document: &Document, terms: &[String], max_chars: usize) -> String {
             terms.iter().any(|term| lower.contains(term))
         })
         .unwrap_or(0);
+
     let start = best.saturating_sub(1);
     let selected = lines
         .iter()
@@ -139,6 +143,7 @@ fn excerpt(document: &Document, terms: &[String], max_chars: usize) -> String {
         .copied()
         .collect::<Vec<_>>()
         .join("\n");
+
     let summary = document.metadata.summary.trim();
     let combined = if summary.is_empty() || selected.contains(summary) {
         selected
@@ -147,12 +152,14 @@ fn excerpt(document: &Document, terms: &[String], max_chars: usize) -> String {
     } else {
         format!("{summary}\n{selected}")
     };
+
     truncate(&combined, max_chars)
 }
 
 fn strip_html(value: &str) -> String {
     let mut output = String::new();
     let mut remaining = value;
+
     while let Some(start) = remaining.find('<') {
         output.push_str(&remaining[..start]);
         remaining = &remaining[start..];
@@ -177,6 +184,7 @@ fn strip_html(value: &str) -> String {
             .unwrap_or("")
             .to_ascii_lowercase();
         remaining = &remaining[end + 1..];
+
         if !closing && matches!(name.as_str(), "script" | "style" | "template") {
             if let Some(close_start) = find_html_closing_tag(remaining, &name) {
                 remaining = &remaining[close_start..];
@@ -189,6 +197,7 @@ fn strip_html(value: &str) -> String {
         }
         output.push(' ');
     }
+
     output.push_str(remaining);
     output.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -271,6 +280,29 @@ mod tests {
         ];
         let hits = search(&documents, "error handling", 5);
         assert_eq!(hits[0].document.metadata.title, "Error Handling");
+    }
+
+    #[test]
+    fn limit_truncates_ranked_results_and_still_excerpts_them() {
+        let mut documents = vec![document(
+            "Error Handling",
+            "Typed failures",
+            &["rust"],
+            "Use Result.",
+        )];
+        documents.extend((0..10).map(|index| {
+            document(
+                &format!("Doc {index}"),
+                "Shared summary",
+                &["rust"],
+                "Error handling matters.",
+            )
+        }));
+
+        let hits = search(&documents, "error handling", 3);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].document.metadata.title, "Error Handling");
+        assert!(hits.iter().all(|hit| !hit.excerpt.is_empty()));
     }
 
     #[test]

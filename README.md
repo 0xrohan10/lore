@@ -204,6 +204,10 @@ Add options:
 - Slugs are globally unique.
 - Every `[[wiki-link]]` resolves.
 
+`check`, `add`, `edit`, and `remove` require the whole wiki to be valid. Retrieval commands do not: `search`, `context`, `show`, and `list` skip any document that fails to parse or validate, name it in a `warning:` line on stderr, and serve the rest. One malformed file therefore cannot hide the wiki from an agent. Run `lore check` to see every problem at once.
+
+`lore context` treats "no relevant guidance" as a normal answer and exits `0`; `lore search` exits non-zero on no match, like `grep`.
+
 Individual documents are limited to 2 MiB, and the in-memory search corpus is limited to 64 MiB. These bounds prevent one file from exhausting the process while rebuilding the index.
 
 The utility does not initialize or operate Git. If the configured docs directory is already a repository, normal Git history provides recovery for edits and removals.

@@ -1,9 +1,11 @@
 mod config;
+mod error;
 mod model;
 mod search;
 mod ui;
 
-use model::{Document, Format, Kind, Wiki};
+use error::{Error, Result, ValidationError};
+use model::{Document, Format, Wiki};
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, ExitCode};
@@ -13,14 +15,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            print_stderr_line(&format!("lore: {message}"));
+        Err(error) => {
+            print_stderr_line(&format!("lore: {error}"));
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(arguments: Vec<String>) -> Result<(), String> {
+fn run(arguments: Vec<String>) -> Result<()> {
     if matches!(arguments.first().map(String::as_str), Some("-h" | "--help")) {
         print_help();
         return Ok(());
@@ -40,44 +42,51 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
     if command == "init" {
         return init_command(&arguments[1..]);
     }
+
     let wiki = open_wiki()?;
+
     match command {
         "add" => add_command(&wiki, &arguments[1..]),
         "search" => search_command(&wiki, &arguments[1..].join(" "), true),
         "context" => search_command(&wiki, &arguments[1..].join(" "), false),
-        "show" => show_command(&wiki, required(&arguments, 1, "show requires a slug")?),
-        "edit" => edit_command(&wiki, required(&arguments, 1, "edit requires a slug")?),
-        "remove" | "rm" => {
-            remove_command(&wiki, required(&arguments, 1, "remove requires a slug")?)
-        }
+        "show" => show_command(&wiki, required(&arguments, 1, "show")?),
+        "edit" => edit_command(&wiki, required(&arguments, 1, "edit")?),
+        "remove" | "rm" => remove_command(&wiki, required(&arguments, 1, "remove")?),
         "list" | "ls" => list_command(&wiki),
         "check" => check_command(&wiki),
-        _ if command.starts_with('-') => Err(format!("unknown option `{command}`")),
+        _ if command.starts_with('-') => Err(Error::UnknownOption {
+            option: command.to_owned(),
+        }),
         _ => search_command(&wiki, &arguments.join(" "), true),
     }
 }
 
-fn init_command(arguments: &[String]) -> Result<(), String> {
+fn init_command(arguments: &[String]) -> Result<()> {
     if matches!(arguments.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
             "Usage: lore init [PATH]\n\nChoose, create, and persist the docs location.\nWithout PATH, lore prompts interactively."
         );
         return Ok(());
     }
+
     if arguments.len() > 1 {
-        return Err("init accepts at most one path".into());
+        return Err(Error::InitTooManyPaths);
     }
     let requested = if let Some(path) = arguments.first() {
         config::normalize_input(path)?
     } else {
         if !io::stdin().is_terminal() {
-            return Err("init requires a path when stdin is not a terminal".into());
+            return Err(Error::InitRequiresPath);
         }
         let default = config::resolve_root()?;
+
         print_stderr(&format!("Docs location [{}]: ", default.display()));
-        io::stderr().flush().map_err(error)?;
+        io::stderr().flush().map_err(Error::Terminal)?;
         let mut response = String::new();
-        io::stdin().read_line(&mut response).map_err(error)?;
+        io::stdin()
+            .read_line(&mut response)
+            .map_err(Error::Terminal)?;
+
         let response = response.trim();
         if response.is_empty() {
             default
@@ -85,11 +94,13 @@ fn init_command(arguments: &[String]) -> Result<(), String> {
             config::normalize_input(response)?
         }
     };
+
     let wiki = Wiki::new(requested);
     wiki.initialize()?;
-    let root = std::fs::canonicalize(wiki.root())
-        .map_err(|err| format!("could not resolve {}: {err}", wiki.root().display()))?;
+
+    let root = std::fs::canonicalize(wiki.root()).map_err(Error::io("resolve", wiki.root()))?;
     let config = config::save_root(&root)?;
+
     print_stdout_line(&format!("Initialized lore at {}", root.display()));
     print_stdout_line(&format!("Saved configuration to {}", config.path.display()));
     if let Some(warning) = config.durability_warning {
@@ -98,71 +109,79 @@ fn init_command(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn open_wiki() -> Result<Wiki, String> {
+fn open_wiki() -> Result<Wiki> {
     let wiki = Wiki::new(config::resolve_root()?);
     wiki.open()?;
     Ok(wiki)
 }
 
-fn add_command(wiki: &Wiki, arguments: &[String]) -> Result<(), String> {
+fn add_command(wiki: &Wiki, arguments: &[String]) -> Result<()> {
     let _lock = wiki.lock_exclusive()?;
     let mut kind = None;
     let mut domain = None;
     let mut format = Format::Markdown;
     let mut title = Vec::new();
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
-            "--kind" | "-k" => {
-                index += 1;
-                kind = Some(Kind::parse(value(arguments, index, "--kind")?)?);
+    let mut arguments = arguments.iter().map(String::as_str);
+
+    while let Some(argument) = arguments.next() {
+        match argument {
+            "--kind" | "-k" => kind = Some(next_value(&mut arguments, "--kind")?.parse()?),
+            "--domain" | "-d" => domain = Some(next_value(&mut arguments, "--domain")?.to_owned()),
+            "--format" | "-f" => format = next_value(&mut arguments, "--format")?.parse()?,
+            option if option.starts_with('-') => {
+                return Err(Error::UnknownAddOption {
+                    option: option.to_owned(),
+                })
             }
-            "--domain" | "-d" => {
-                index += 1;
-                domain = Some(value(arguments, index, "--domain")?.to_owned());
-            }
-            "--format" | "-f" => {
-                index += 1;
-                format = Format::parse(value(arguments, index, "--format")?)?;
-            }
-            value if value.starts_with('-') => return Err(format!("unknown add option `{value}`")),
-            value => title.push(value),
+            word => title.push(word),
         }
-        index += 1;
     }
-    let kind = kind.ok_or("add requires --kind principle|recipe")?;
-    let domain = domain.ok_or("add requires --domain DOMAIN")?;
+
+    let kind = kind.ok_or(Error::AddRequiresKind)?;
+    let domain = domain.ok_or(Error::AddRequiresDomain)?;
     if title.is_empty() {
-        return Err("add requires a title".into());
+        return Err(Error::AddRequiresTitle);
     }
+
     let document = wiki.create_template(&title.join(" "), kind, &domain, format)?;
     edit_until_valid(wiki, &document, true)?;
+
     print_stdout_line(&format!("Created {}", document.path.display()));
     Ok(())
 }
 
-fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<(), String> {
+fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<()> {
     let opens_editor = interactive && io::stdout().is_terminal() && io::stdin().is_terminal();
-    let _lock = if opens_editor {
-        wiki.lock_exclusive()?
-    } else {
-        wiki.lock_shared()?
-    };
-    let documents = validated_documents(wiki)?;
     if opens_editor {
-        if let Some(slug) = ui::pick(&documents, query)? {
-            let document = documents
-                .iter()
-                .find(|document| document.metadata.slug == slug)
-                .ok_or_else(|| format!("selected document `{slug}` disappeared"))?;
-            edit_until_valid(wiki, document, false)?;
-        }
-        return Ok(());
+        // Browsing only needs a shared lock; upgrade once the user commits to editing so
+        // an open picker never blocks a concurrent `lore context`.
+        let documents = {
+            let _lock = wiki.lock_shared()?;
+            readable_documents(wiki)?
+        };
+        let Some(slug) = ui::pick(&documents, query)? else {
+            return Ok(());
+        };
+        let _lock = wiki.lock_exclusive()?;
+        let document = wiki.find(&slug)?;
+        return edit_until_valid(wiki, &document, false);
     }
+    let _lock = wiki.lock_shared()?;
+    let documents = readable_documents(wiki)?;
     let hits = search::search(&documents, query, 5);
+
     if hits.is_empty() {
-        return Err(format!("no documents match `{query}`"));
+        if !interactive {
+            // `context` is agent-facing: no relevant guidance is a normal answer, not a
+            // command failure, so it reports on stderr and still exits successfully.
+            print_stderr_line(&format!("no documents match `{query}`"));
+            return Ok(());
+        }
+        return Err(Error::NoMatches {
+            query: query.to_owned(),
+        });
     }
+
     for (index, hit) in hits.iter().enumerate() {
         let relative = hit
             .document
@@ -170,6 +189,7 @@ fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<(), Str
             .strip_prefix(wiki.root())
             .unwrap_or(&hit.document.path);
         let separator = if index > 0 { "\n---\n\n" } else { "" };
+
         let output = format!(
             "{separator}## {}\nslug: {}\nkind: {}\ndomain: {}\ntags: [{}]\npath: {}\nscore: {:.1}\n\n{}\n",
             hit.document.metadata.title,
@@ -186,33 +206,35 @@ fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<(), Str
     Ok(())
 }
 
-fn show_command(wiki: &Wiki, slug: &str) -> Result<(), String> {
+fn show_command(wiki: &Wiki, slug: &str) -> Result<()> {
     let _lock = wiki.lock_shared()?;
-    let document = wiki.find(slug)?;
+    let (document, warnings) = wiki.find_readable(slug)?;
+    report_warnings(&warnings);
     print_document_output(&format!("{}\n", document.agent_view(wiki.root())));
     Ok(())
 }
 
-fn edit_command(wiki: &Wiki, slug: &str) -> Result<(), String> {
+fn edit_command(wiki: &Wiki, slug: &str) -> Result<()> {
     let _lock = wiki.lock_exclusive()?;
     let document = wiki.find(slug)?;
     edit_until_valid(wiki, &document, false)
 }
 
-fn remove_command(wiki: &Wiki, slug: &str) -> Result<(), String> {
+fn remove_command(wiki: &Wiki, slug: &str) -> Result<()> {
     let _lock = wiki.lock_exclusive()?;
     let path = wiki.remove(slug)?;
     print_stdout_line(&format!("Removed {}", path.display()));
     Ok(())
 }
 
-fn list_command(wiki: &Wiki) -> Result<(), String> {
+fn list_command(wiki: &Wiki) -> Result<()> {
     let _lock = wiki.lock_shared()?;
-    for document in validated_documents(wiki)? {
+    for document in readable_documents(wiki)? {
         let relative = document
             .path
             .strip_prefix(wiki.root())
             .unwrap_or(&document.path);
+
         print_stdout_line(&format!(
             "{}\t{}\t{}\t{}",
             document.metadata.slug,
@@ -224,18 +246,30 @@ fn list_command(wiki: &Wiki) -> Result<(), String> {
     Ok(())
 }
 
-fn check_command(wiki: &Wiki) -> Result<(), String> {
+fn check_command(wiki: &Wiki) -> Result<()> {
     let _lock = wiki.lock_shared()?;
     let documents = validated_documents(wiki)?;
     println!("Valid: {} document(s)", documents.len());
     Ok(())
 }
 
-fn validated_documents(wiki: &Wiki) -> Result<Vec<Document>, String> {
-    wiki.validate().map_err(|errors| errors.join("\n"))
+fn validated_documents(wiki: &Wiki) -> Result<Vec<Document>> {
+    wiki.validate().map_err(Error::Invalid)
 }
 
-fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Result<(), String> {
+fn readable_documents(wiki: &Wiki) -> Result<Vec<Document>> {
+    let (documents, warnings) = wiki.readable_documents()?;
+    report_warnings(&warnings);
+    Ok(documents)
+}
+
+fn report_warnings(warnings: &[ValidationError]) {
+    for warning in warnings {
+        print_stderr_line(&format!("warning: {warning}"));
+    }
+}
+
+fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Result<()> {
     loop {
         if let Err(editor_error) = open_editor(document) {
             if new_document {
@@ -243,6 +277,7 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
             }
             return Err(editor_error);
         }
+
         match wiki.validate() {
             Ok(documents) => {
                 if documents
@@ -256,11 +291,14 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
                     }
                     return Ok(());
                 }
-                let message = format!("editor removed or moved {}", document.path.display());
+
+                let moved = Error::EditorMovedDocument {
+                    path: document.path.clone(),
+                };
                 return Err(if new_document {
-                    preserve_draft(wiki, document, message)
+                    preserve_draft(wiki, document, moved)
                 } else {
-                    message
+                    moved
                 });
             }
             Err(errors) => {
@@ -268,12 +306,14 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
                 for message in errors {
                     print_stderr_line(&format!("  - {message}"));
                 }
+
                 if !io::stdin().is_terminal() {
                     if new_document {
-                        return Err(preserve_draft(wiki, document, "document is invalid".into()));
+                        return Err(preserve_draft(wiki, document, Error::DocumentInvalid));
                     }
-                    return Err("document is invalid".into());
+                    return Err(Error::DocumentInvalid);
                 }
+
                 print_stderr(&format!(
                     "Press Enter to edit again, or type q to {}: ",
                     if new_document {
@@ -282,82 +322,93 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
                         "stop"
                     }
                 ));
+
                 if let Err(err) = io::stderr().flush() {
-                    let message = format!("could not write validation prompt: {err}");
+                    let failure = Error::ValidationPromptWrite(err);
                     return Err(if new_document {
-                        preserve_draft(wiki, document, message)
+                        preserve_draft(wiki, document, failure)
                     } else {
-                        message
+                        failure
                     });
                 }
+
                 let mut response = String::new();
                 if let Err(err) = io::stdin().read_line(&mut response) {
-                    let message = format!("could not read validation response: {err}");
+                    let failure = Error::ValidationPromptRead(err);
                     return Err(if new_document {
-                        preserve_draft(wiki, document, message)
+                        preserve_draft(wiki, document, failure)
                     } else {
-                        message
+                        failure
                     });
                 }
+
                 if response.trim().eq_ignore_ascii_case("q") {
                     if new_document {
                         wiki.discard(document)?;
                     }
-                    return Err("document is invalid".into());
+                    return Err(Error::DocumentInvalid);
                 }
             }
         }
     }
 }
 
-fn preserve_draft(wiki: &Wiki, document: &Document, reason: String) -> String {
+fn preserve_draft(wiki: &Wiki, document: &Document, reason: Error) -> Error {
     if !wiki.has_artifacts(document) {
         return reason;
     }
+
     match wiki.quarantine(document) {
-        Ok(path) => format!("{reason}; draft preserved in {}", path.display()),
-        Err(err) => format!("{reason}; could not quarantine the draft: {err}"),
+        Ok(path) => Error::DraftPreserved {
+            source: Box::new(reason),
+            path,
+        },
+        Err(cause) => Error::DraftQuarantineFailed {
+            source: Box::new(reason),
+            cause: Box::new(cause),
+        },
     }
 }
 
-fn open_editor(document: &Document) -> Result<(), String> {
+fn open_editor(document: &Document) -> Result<()> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".into());
-    let parts = shell_words::split(&editor)
-        .map_err(|err| format!("invalid VISUAL or EDITOR value: {err}"))?;
+
+    let parts = shell_words::split(&editor).map_err(Error::InvalidEditor)?;
     let Some((executable, arguments)) = parts.split_first() else {
-        return Err("VISUAL or EDITOR is empty".into());
+        return Err(Error::EmptyEditor);
     };
+
     let mut command = Command::new(executable);
     command.args(arguments).arg(&document.path);
     if let Some(sidecar) = document.sidecar_path() {
         command.arg(sidecar);
     }
-    let status = command.status().map_err(error)?;
+
+    let status = command.status().map_err(|source| Error::EditorSpawn {
+        editor: executable.clone(),
+        source,
+    })?;
+
     if status.success() {
         Ok(())
     } else {
-        Err(format!("editor exited with status {status}"))
+        Err(Error::EditorFailed { status })
     }
 }
 
-fn required<'a>(arguments: &'a [String], index: usize, message: &str) -> Result<&'a str, String> {
+fn required<'a>(arguments: &'a [String], index: usize, command: &'static str) -> Result<&'a str> {
     arguments
         .get(index)
         .map(String::as_str)
-        .ok_or_else(|| message.into())
+        .ok_or(Error::MissingSlug { command })
 }
 
-fn value<'a>(arguments: &'a [String], index: usize, option: &str) -> Result<&'a str, String> {
-    arguments
-        .get(index)
-        .map(String::as_str)
-        .ok_or_else(|| format!("{option} requires a value"))
-}
-
-fn error(error: impl std::fmt::Display) -> String {
-    error.to_string()
+fn next_value<'a>(arguments: &mut impl Iterator<Item = &'a str>, option: &str) -> Result<&'a str> {
+    arguments.next().ok_or_else(|| Error::MissingOptionValue {
+        option: option.to_owned(),
+    })
 }
 
 fn print_document_output(value: &str) {
@@ -372,7 +423,7 @@ fn print_stderr(value: &str) {
     eprint!("{}", terminal_safe(value, io::stderr().is_terminal()));
 }
 
-fn print_stderr_line(value: &str) {
+pub(crate) fn print_stderr_line(value: &str) {
     eprintln!("{}", terminal_safe(value, io::stderr().is_terminal()));
 }
 
@@ -385,10 +436,12 @@ fn terminal_safe(value: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn escape_terminal_controls(value: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut output = String::with_capacity(value.len());
     for character in value.chars() {
         if character.is_control() && !matches!(character, '\n' | '\t') {
-            output.push_str(&format!("\\u{{{:x}}}", character as u32));
+            let _ = write!(output, "\\u{{{:x}}}", character as u32);
         } else {
             output.push(character);
         }
