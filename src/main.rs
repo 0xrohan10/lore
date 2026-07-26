@@ -8,6 +8,7 @@ use error::{Error, Result, ValidationError};
 use model::{Document, Format, Wiki};
 use std::env;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -146,7 +147,7 @@ fn add_command(wiki: &Wiki, arguments: &[String]) -> Result<()> {
     }
 
     let document = wiki.create_template(&title.join(" "), kind, &domain, format)?;
-    edit_until_valid(wiki, &document, true)?;
+    edit_until_valid(wiki, &document.path.clone(), Some(&document))?;
 
     print_stdout_line(&format!("Created {}", document.path.display()));
     Ok(())
@@ -165,8 +166,10 @@ fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<()> {
             return Ok(());
         };
         let _lock = wiki.lock_exclusive()?;
-        let document = wiki.find(&slug)?;
-        return edit_until_valid(wiki, &document, false);
+        let (path, diagnostics) = wiki.find_editable(&slug)?;
+        report_warnings(&diagnostics);
+
+        return edit_until_valid(wiki, &path, None);
     }
     let _lock = wiki.lock_shared()?;
     let documents = readable_documents(wiki)?;
@@ -210,18 +213,18 @@ fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<()> {
 
 fn show_command(wiki: &Wiki, slug: &str) -> Result<()> {
     let _lock = wiki.lock_shared()?;
-    let (document, warnings) = wiki.find_readable(slug)?;
-    report_warnings(&warnings);
+    let (document, diagnostics) = wiki.find_parsed(slug)?;
+    report_warnings(&diagnostics);
     print_document_output(&format!("{}\n", document.agent_view(wiki.root())));
     Ok(())
 }
 
 fn edit_command(wiki: &Wiki, slug: &str) -> Result<()> {
     let _lock = wiki.lock_exclusive()?;
-    let (document, diagnostics) = wiki.find_parsed(slug)?;
+    let (path, diagnostics) = wiki.find_editable(slug)?;
     report_warnings(&diagnostics);
 
-    edit_until_valid(wiki, &document, false)
+    edit_until_valid(wiki, &path, None)
 }
 
 fn remove_command(wiki: &Wiki, slug: &str) -> Result<()> {
@@ -273,13 +276,13 @@ fn report_warnings(warnings: &[ValidationError]) {
     }
 }
 
-fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Result<()> {
+fn edit_until_valid(wiki: &Wiki, path: &Path, draft: Option<&Document>) -> Result<()> {
     loop {
-        if let Err(editor_error) = open_editor(document) {
-            if new_document {
-                return Err(preserve_draft(wiki, document, editor_error));
-            }
-            return Err(editor_error);
+        if let Err(editor_error) = open_editor(path) {
+            return Err(match draft {
+                Some(document) => preserve_draft(wiki, document, editor_error),
+                None => editor_error,
+            });
         }
 
         // Only the document being edited has to end up valid. Problems in other
@@ -287,25 +290,22 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
         // unrelated broken file would make `edit` impossible to finish.
         let (mine, theirs): (Vec<_>, Vec<_>) = match wiki.validate() {
             Ok(_) => (Vec::new(), Vec::new()),
-            Err(errors) => errors
-                .into_iter()
-                .partition(|error| error.concerns(&document.path)),
+            Err(errors) => errors.into_iter().partition(|error| error.concerns(path)),
         };
 
         if mine.is_empty() {
-            if !document.path.is_file() {
+            if !path.is_file() {
                 let moved = Error::EditorMovedDocument {
-                    path: document.path.clone(),
+                    path: path.to_path_buf(),
                 };
-                return Err(if new_document {
-                    preserve_draft(wiki, document, moved)
-                } else {
-                    moved
+                return Err(match draft {
+                    Some(document) => preserve_draft(wiki, document, moved),
+                    None => moved,
                 });
             }
 
             report_warnings(&theirs);
-            if new_document {
+            if let Some(document) = draft {
                 if let Some(warning) = wiki.commit(document)? {
                     print_stderr_line(&format!("warning: {warning}"));
                 }
@@ -320,15 +320,15 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
         }
 
         if !io::stdin().is_terminal() {
-            if new_document {
-                return Err(preserve_draft(wiki, document, Error::DocumentInvalid));
-            }
-            return Err(Error::DocumentInvalid);
+            return Err(match draft {
+                Some(document) => preserve_draft(wiki, document, Error::DocumentInvalid),
+                None => Error::DocumentInvalid,
+            });
         }
 
         print_stderr(&format!(
             "Press Enter to edit again, or type q to {}: ",
-            if new_document {
+            if draft.is_some() {
                 "discard the draft"
             } else {
                 "stop"
@@ -337,25 +337,23 @@ fn edit_until_valid(wiki: &Wiki, document: &Document, new_document: bool) -> Res
 
         if let Err(err) = io::stderr().flush() {
             let failure = Error::ValidationPromptWrite(err);
-            return Err(if new_document {
-                preserve_draft(wiki, document, failure)
-            } else {
-                failure
+            return Err(match draft {
+                Some(document) => preserve_draft(wiki, document, failure),
+                None => failure,
             });
         }
 
         let mut response = String::new();
         if let Err(err) = io::stdin().read_line(&mut response) {
             let failure = Error::ValidationPromptRead(err);
-            return Err(if new_document {
-                preserve_draft(wiki, document, failure)
-            } else {
-                failure
+            return Err(match draft {
+                Some(document) => preserve_draft(wiki, document, failure),
+                None => failure,
             });
         }
 
         if response.trim().eq_ignore_ascii_case("q") {
-            if new_document {
+            if let Some(document) = draft {
                 wiki.discard(document)?;
             }
             return Err(Error::DocumentInvalid);
@@ -380,7 +378,7 @@ fn preserve_draft(wiki: &Wiki, document: &Document, reason: Error) -> Error {
     }
 }
 
-fn open_editor(document: &Document) -> Result<()> {
+fn open_editor(path: &Path) -> Result<()> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".into());
@@ -391,10 +389,7 @@ fn open_editor(document: &Document) -> Result<()> {
     };
 
     let mut command = Command::new(executable);
-    command.args(arguments).arg(&document.path);
-    if let Some(sidecar) = document.sidecar_path() {
-        command.arg(sidecar);
-    }
+    command.args(arguments).args(model::editor_paths(path));
 
     let status = command.status().map_err(|source| Error::EditorSpawn {
         editor: executable.clone(),

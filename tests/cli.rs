@@ -32,6 +32,7 @@ struct Fixture {
     config: PathBuf,
     editor: PathBuf,
     appender: PathBuf,
+    repairer: PathBuf,
 }
 
 impl Fixture {
@@ -45,6 +46,7 @@ impl Fixture {
             config: home.join("config.toml"),
             editor: home.join("editor.sh"),
             appender: home.join("appender.sh"),
+            repairer: home.join("repairer.sh"),
             home,
         };
         fixture.write_editors();
@@ -54,6 +56,19 @@ impl Fixture {
     /// A POSIX-sh stand-in for `$EDITOR` that fills in the empty `summary` field
     /// of every file it is handed, which is what a human would do with the template.
     fn write_editors(&self) {
+        // Rewrites a file as a valid document, deriving its metadata from its path.
+        fs::write(
+            &self.repairer,
+            "#!/bin/sh\n\
+             for target in \"$@\"; do\n\
+             \x20 slug=$(basename \"$target\" .md)\n\
+             \x20 domain=$(basename \"$(dirname \"$target\")\")\n\
+             \x20 kind=$(basename \"$(dirname \"$(dirname \"$target\")\")\")\n\
+             \x20 printf -- '---\\ntitle: %s\\nsummary: Repaired by the test editor\\ntags: []\\nkind: %s\\ndomain: %s\\nslug: %s\\n---\\n\\nBody.\\n' \\\n\
+             \x20   \"$slug\" \"${kind%s}\" \"$domain\" \"$slug\" > \"$target\"\n\
+             done\n",
+        )
+        .unwrap();
         fs::write(
             &self.appender,
             "#!/bin/sh\nfor target in \"$@\"; do\n  printf '%s\\n' 'Appended by the test editor.' >> \"$target\"\ndone\n",
@@ -78,7 +93,7 @@ impl Fixture {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for script in [&self.editor, &self.appender] {
+            for script in [&self.editor, &self.appender, &self.repairer] {
                 fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
@@ -662,10 +677,10 @@ fn edit_succeeds_despite_an_unrelated_broken_document() {
     assert!(output.stderr.contains("broken.md"), "{}", output.stderr);
 }
 
-/// A document too damaged to parse has no readable slug, so it cannot be reached by
-/// slug at all and has to be repaired by hand.
+/// A document too damaged to parse cannot name itself, so `edit` falls back to the
+/// slug implied by its filename. Without this there is no way to repair it in place.
 #[test]
-fn edit_cannot_reach_a_document_that_does_not_parse() {
+fn edit_repairs_a_document_that_does_not_parse() {
     let fixture = Fixture::new();
     fixture.init();
     fs::create_dir_all(fixture.wiki.join("principles/rust")).unwrap();
@@ -675,10 +690,63 @@ fn edit_cannot_reach_a_document_that_does_not_parse() {
     )
     .unwrap();
 
-    let output = fixture.run_editing(&["edit", "broken"]);
+    let repairer = fixture.repairer.clone();
+    let output = fixture.run_with_editor(repairer.to_str().unwrap(), &["edit", "broken"]);
 
-    assert_eq!(output.code, Some(1));
-    assert!(output.stderr.contains("no document has slug `broken`"));
+    assert!(output.success(), "{}", output.stderr);
+    assert!(fixture.run(&["check"]).success());
+    assert!(fixture
+        .run(&["show", "broken"])
+        .stdout
+        .contains("Repaired by the test editor"));
+}
+
+/// A CRLF editor previously produced documents that could never be parsed at all.
+#[test]
+fn documents_with_crlf_line_endings_parse() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fs::create_dir_all(fixture.wiki.join("principles/rust")).unwrap();
+    fs::write(
+        fixture.wiki.join("principles/rust/crlf.md"),
+        concat!(
+            "---\r\ntitle: crlf\r\nsummary: Written by a CRLF editor\r\n",
+            "tags: []\r\nkind: principle\r\ndomain: rust\r\nslug: crlf\r\n",
+            "---\r\n\r\nBody.\r\n",
+        ),
+    )
+    .unwrap();
+
+    let check = fixture.run(&["check"]);
+    assert!(check.success(), "{}", check.stderr);
+    assert!(check.stdout.contains("Valid: 1 document(s)"));
+    assert!(fixture
+        .run(&["show", "crlf"])
+        .stdout
+        .contains("Written by a CRLF editor"));
+}
+
+/// `show` had the same defect `edit` did: a document whose metadata is invalid still
+/// exists and should be inspectable, with its problems reported rather than hidden.
+#[test]
+fn show_displays_an_invalid_document_and_warns_about_it() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let path = fixture.write_document("principles", "rust", "typed-errors", "Body.");
+    let blanked = fs::read_to_string(&path)
+        .unwrap()
+        .replace("summary: Summary for typed-errors", "summary: ''");
+    fs::write(&path, blanked).unwrap();
+
+    let output = fixture.run(&["show", "typed-errors"]);
+
+    assert!(output.success(), "{}", output.stderr);
+    assert!(output.stdout.contains("slug: typed-errors"));
+    assert!(
+        output.stderr.contains("has an empty `summary`"),
+        "{}",
+        output.stderr
+    );
 }
 
 #[test]

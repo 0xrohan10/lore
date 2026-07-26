@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::model::Document;
 use crate::search;
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::style::{Attribute, Print, SetAttribute};
 use crossterm::terminal::{
@@ -26,6 +26,9 @@ pub fn pick(documents: &[Document], initial_query: &str) -> Result<Option<String
         let Event::Key(key) = event::read().map_err(Error::Terminal)? else {
             continue;
         };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {

@@ -1,5 +1,6 @@
 use crate::error::{Error, Field, Result, ValidationError};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -390,41 +391,12 @@ impl Wiki {
         })
     }
 
-    pub fn find(&self, slug: &str) -> Result<Document> {
-        self.valid_documents()?
-            .into_iter()
-            .find(|document| document.metadata.slug == slug)
-            .ok_or_else(|| Error::UnknownSlug {
-                slug: slug.to_owned(),
-            })
-    }
-
-    /// Looks a document up without requiring the rest of the wiki to be valid. A slug
-    /// that resolves to more than one readable document is still ambiguous and fails.
-    pub fn find_readable(&self, slug: &str) -> Result<(Document, Vec<ValidationError>)> {
-        let (documents, warnings) = self.readable_documents()?;
-
-        let mut matches = documents
-            .into_iter()
-            .filter(|document| document.metadata.slug == slug);
-        let document = matches.next().ok_or_else(|| Error::UnknownSlug {
-            slug: slug.to_owned(),
-        })?;
-        if matches.next().is_some() {
-            return Err(Error::AmbiguousSlug {
-                slug: slug.to_owned(),
-            });
-        }
-
-        Ok((document, warnings))
-    }
-
     /// Looks a document up among everything that parsed, without requiring it — or the
     /// rest of the wiki — to validate. `edit` uses this so a document can still be
     /// opened precisely when it has become invalid and most needs repairing. A document
     /// too broken to parse has no readable slug and cannot be found this way.
     pub fn find_parsed(&self, slug: &str) -> Result<(Document, Vec<ValidationError>)> {
-        let (documents, diagnostics) = self.load()?;
+        let (documents, mut diagnostics) = self.load()?;
         let mut matches = documents
             .into_iter()
             .filter(|document| document.metadata.slug == slug);
@@ -437,8 +409,49 @@ impl Wiki {
                 slug: slug.to_owned(),
             });
         }
+        diagnostics.extend(validate_metadata(&document, &self.root));
 
         Ok((document, diagnostics))
+    }
+
+    /// The file `edit` should open for `slug`. Prefers a document that parsed;
+    /// otherwise falls back to a file whose name implies the slug but whose contents
+    /// could not be parsed, which is the only way to reach a document too damaged to
+    /// name itself.
+    pub fn find_editable(&self, slug: &str) -> Result<(PathBuf, Vec<ValidationError>)> {
+        let (documents, diagnostics) = self.load()?;
+        let mut matches = documents
+            .iter()
+            .filter(|document| document.metadata.slug == slug);
+
+        if let Some(document) = matches.next() {
+            if matches.next().is_some() {
+                return Err(Error::AmbiguousSlug {
+                    slug: slug.to_owned(),
+                });
+            }
+            return Ok((document.path.clone(), diagnostics));
+        }
+
+        let mut unparsed = diagnostics
+            .iter()
+            .filter_map(|diagnostic| match diagnostic {
+                ValidationError::Unreadable { path, .. } if file_stem(path) == slug => Some(path),
+                _ => None,
+            });
+        let path = unparsed
+            .next()
+            .ok_or_else(|| Error::UnknownSlug {
+                slug: slug.to_owned(),
+            })?
+            .clone();
+        if unparsed.next().is_some() {
+            return Err(Error::AmbiguousSlug {
+                slug: slug.to_owned(),
+            });
+        }
+
+        Ok((path, diagnostics))
     }
 
     pub fn create_template(
@@ -779,23 +792,47 @@ fn collect_documents(directory: &Path, output: &mut Vec<PathBuf>) -> Result<()> 
 fn parse_markdown(path: &Path, raw: &str) -> Result<(Metadata, String)> {
     let rest = raw
         .strip_prefix("---\n")
+        .or_else(|| raw.strip_prefix("---\r\n"))
         .ok_or_else(|| Error::MissingFrontmatter {
             path: path.to_path_buf(),
         })?;
 
     let (frontmatter, body) =
-        rest.split_once("\n---\n")
-            .ok_or_else(|| Error::UnterminatedFrontmatter {
-                path: path.to_path_buf(),
-            })?;
+        split_frontmatter(rest).ok_or_else(|| Error::UnterminatedFrontmatter {
+            path: path.to_path_buf(),
+        })?;
 
     let metadata =
-        serde_yaml_ng::from_str(frontmatter).map_err(|source| Error::InvalidFrontmatter {
-            path: path.to_path_buf(),
-            source,
+        serde_yaml_ng::from_str(&without_carriage_returns(frontmatter)).map_err(|source| {
+            Error::InvalidFrontmatter {
+                path: path.to_path_buf(),
+                source,
+            }
         })?;
 
     Ok((metadata, body.to_owned()))
+}
+
+/// YAML parsing trips over the carriage returns a CRLF editor leaves behind, so they
+/// are removed before the frontmatter is handed to the parser. The body keeps whatever
+/// line endings the author used.
+fn without_carriage_returns(value: &str) -> Cow<'_, str> {
+    if value.contains('\r') {
+        Cow::Owned(value.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+/// Splits frontmatter from body at the closing `---`, accepting either line ending so
+/// a document written by a CRLF editor still parses.
+fn split_frontmatter(rest: &str) -> Option<(&str, &str)> {
+    let lf = rest.split_once("\n---\n");
+    let crlf = rest.split_once("\r\n---\r\n");
+    match (lf, crlf) {
+        (Some(lf), Some(crlf)) => Some(if lf.0.len() <= crlf.0.len() { lf } else { crlf }),
+        (found, None) | (None, found) => found,
+    }
 }
 
 fn write_template(path: &Path, format: Format, metadata: &Metadata) -> Result<String> {
@@ -1410,6 +1447,23 @@ fn create_staging_directory(parent: &Path, slug: &str) -> Result<PathBuf> {
     })
 }
 
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The files an editor should open for the document at `path`: the document itself
+/// and, for text and HTML, its metadata sidecar.
+pub fn editor_paths(path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![path.to_path_buf()];
+    if matches!(Format::from_path(path), Some(Format::Text | Format::Html)) {
+        paths.push(sidecar_path(path));
+    }
+
+    paths
+}
+
 fn sidecar_path(path: &Path) -> PathBuf {
     let name = path
         .file_stem()
@@ -1665,8 +1719,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(wiki.find("typed-errors").is_err());
-        let (document, warnings) = wiki.find_readable("typed-errors").unwrap();
+        let (document, warnings) = wiki.find_parsed("typed-errors").unwrap();
         assert_eq!(document.metadata.slug, "typed-errors");
         assert!(warnings.iter().any(|error| matches!(error, ValidationError::Unreadable { path, source: Error::MissingFrontmatter { .. } } if path.ends_with("broken.md"))));
         fs::remove_dir_all(wiki.root()).unwrap();
@@ -1684,7 +1737,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = wiki.find_readable("typed-errors").unwrap_err();
+        let error = wiki.find_parsed("typed-errors").unwrap_err();
         assert!(matches!(error, Error::AmbiguousSlug { slug } if slug == "typed-errors"));
         fs::remove_dir_all(wiki.root()).unwrap();
     }
@@ -1822,15 +1875,8 @@ mod tests {
             .replace("slug: second", "slug: first");
         fs::write(&second.path, duplicate).unwrap();
 
-        let error = wiki.find("first").unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Invalid(ref errors)
-                if errors.iter().any(|error| matches!(
-                    error,
-                    ValidationError::DuplicateSlug { slug, .. } if slug == "first"
-                ))
-        ));
+        let error = wiki.find_parsed("first").unwrap_err();
+        assert!(matches!(error, Error::AmbiguousSlug { ref slug } if slug == "first"));
         assert!(wiki.remove("first").is_err());
         assert!(first.path.exists());
         assert!(second.path.exists());

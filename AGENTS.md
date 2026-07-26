@@ -29,10 +29,10 @@
 - Require the wiki marker on normal commands; only `init` may create a wiki root.
 - Hold a shared lock for reads and an exclusive lock across validation plus mutation. Do not hold a lock while the interactive picker is open; take the exclusive lock only once a document is selected.
 - Keep retrieval (`search`, `context`, `show`, `list`) tolerant of individual bad documents and keep `check` strict.
-- Scope `edit` to the document being edited: resolve its slug through `find_parsed` so an invalid document can still be opened, and require only diagnostics that `ValidationError::concerns` attributes to it before finishing. A broken file elsewhere must warn, not block.
+- Scope `edit` and `show` to the document asked for: resolve through `find_editable` or `find_parsed` so an invalid document can still be reached, and require only diagnostics that `ValidationError::concerns` attributes to it before finishing. A broken file elsewhere must warn, not block.
 - Report usage errors before opening the wiki, so a mistyped flag never surfaces as a missing wiki.
 - Treat Markdown frontmatter and text/HTML sidecars as one logical metadata schema.
-- Rebuild search state from disk; do not add a persistent index without a concrete performance need.
+- Rebuild search state from disk; do not add a persistent index without a concrete performance need. Precomputing a lowercased corpus was measured and is slower than lowercasing per document, which stays cache-hot; the real cost is the per-term scan.
 - Keep `context` output bounded and stable for LLM callers.
 - Return typed errors, never `String`. Add a variant to `Error` or `ValidationError` rather than formatting a message at the call site, and reuse `Error::io("verb", path)` for filesystem failures.
 - Assert on error variants with `matches!` in tests, not on substrings of their rendered text.
