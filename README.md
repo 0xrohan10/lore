@@ -126,6 +126,8 @@ lore search error handling
 
 When stdin and stdout are terminals, search opens an interactive picker and the selected document opens in your editor. Search ranks title and slug matches first, followed by tags, summary, and full document text. HTML is searched as visible text rather than raw markup.
 
+Query terms match at the start of a word, so `error` finds `errors` without `a` matching every `partial`. Terms shorter than three characters must match a whole word. This keeps a natural-language query such as `should I add a dependency` from being swamped by its filler words.
+
 When output is piped, search prints the five highest-ranked excerpts instead:
 
 ```sh

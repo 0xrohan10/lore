@@ -1,6 +1,9 @@
 use crate::model::Document;
 use std::borrow::Cow;
 
+/// Terms shorter than this must match a complete word rather than a word prefix.
+const MIN_PREFIX_CHARS: usize = 3;
+
 pub struct SearchHit<'a> {
     pub document: &'a Document,
     pub score: f64,
@@ -83,12 +86,42 @@ fn searchable_content(document: &Document) -> String {
     }
 }
 
+/// Counts matches that begin a word.
+///
+/// Plain substring counting let a short query term match inside unrelated words, so
+/// `a` scored against every `p-a-rtial` and `degr-a-d-a-tion` in the corpus and buried
+/// the one term that carried meaning. Anchoring to the start of a word keeps useful
+/// prefix matches — `error` still finds `errors` — without that noise.
 fn occurrences(haystack: &str, needle: &str) -> usize {
     if needle.is_empty() {
-        0
-    } else {
-        haystack.match_indices(needle).count()
+        return 0;
     }
+
+    // A one- or two-character term matches too many word beginnings to be a signal:
+    // `a` would count every `and` and `add`. Require those to be whole words, and let
+    // longer terms match a prefix so `error` still finds `errors`.
+    let whole_word = needle.chars().count() < MIN_PREFIX_CHARS;
+    haystack
+        .match_indices(needle)
+        .filter(|(index, matched)| {
+            begins_word(haystack, *index)
+                && (!whole_word || ends_word(haystack, index + matched.len()))
+        })
+        .count()
+}
+
+fn begins_word(haystack: &str, index: usize) -> bool {
+    haystack[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|character| !character.is_alphanumeric())
+}
+
+fn ends_word(haystack: &str, index: usize) -> bool {
+    haystack[index..]
+        .chars()
+        .next()
+        .is_none_or(|character| !character.is_alphanumeric())
 }
 
 fn fuzzy_score(text: &str, query: &str) -> Option<f64> {
@@ -303,6 +336,40 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].document.metadata.title, "Error Handling");
         assert!(hits.iter().all(|hit| !hit.excerpt.is_empty()));
+    }
+
+    #[test]
+    fn occurrences_anchor_to_word_starts() {
+        // A one-character term used to match inside every other word in the corpus.
+        assert_eq!(occurrences("partial failure degradation", "a"), 0);
+        assert_eq!(occurrences("a malformed member", "a"), 1);
+        // Longer terms still match a word prefix.
+        assert_eq!(occurrences("handle errors well", "error"), 1);
+        assert_eq!(occurrences("handle errors well", "rror"), 0);
+        // Short terms must be whole words, so `go` does not match `golang`.
+        assert_eq!(occurrences("go golang", "go"), 1);
+    }
+
+    #[test]
+    fn filler_words_do_not_outweigh_the_meaningful_term() {
+        let documents = vec![
+            document(
+                "Partial Failure Degradation",
+                "Data resilience",
+                &["architecture"],
+                "A malformed member must not hide the whole collection.",
+            ),
+            document(
+                "Std Before Crates",
+                "Dependency policy",
+                &["rust"],
+                "Check whether std has grown the feature before adding a dependency.",
+            ),
+        ];
+
+        // `should`, `I` and `a` must not bury `dependency`, which appears in one document.
+        let hits = search(&documents, "should I add a dependency", 5);
+        assert_eq!(hits[0].document.metadata.title, "Std Before Crates");
     }
 
     #[test]
