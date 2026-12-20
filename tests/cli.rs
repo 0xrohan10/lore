@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 #[test]
-fn plain_project_is_read_only_and_separate_from_managed_wiki() {
+fn plain_retrieval_leaves_project_and_managed_wiki_separate() {
     let fixture = Fixture::new();
     fixture.init();
     fixture.write_document("recipes", "ops", "personal", "privateword");
@@ -43,9 +43,11 @@ fn plain_project_is_read_only_and_separate_from_managed_wiki() {
     }
     let missing = cg(&["context", "privateword"]);
     assert!(missing.success() && missing.stdout.is_empty());
-    for command in ["init", "add", "edit", "rm", "drafts"] {
+    for command in ["init", "add", "rm", "drafts"] {
         assert!(!cg(&[command, "Index"]).success());
     }
+    assert!(!cg(&["edit"]).success());
+    assert!(cg(&["edit", "Index"]).success()); // `true` exits without saving.
     assert_eq!(fs::read(&fixture.config).unwrap(), config);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     assert_eq!(fs::read_to_string(root.join("Index.md")).unwrap(), source);
@@ -736,6 +738,179 @@ fn remove_requires_a_slug() {
 }
 
 // ---- edit ----
+
+#[cfg(unix)]
+mod plain_edit {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const ORIGINAL: &str = "# Notes\n<a id=\"ref\"></a>\nEvidence\n";
+    const INDEX: &str = "# Index\n[reference](./Notes.md#ref)\n";
+
+    fn project() -> Fixture {
+        let fixture = Fixture::new();
+        fs::create_dir(&fixture.wiki).unwrap();
+        fs::write(fixture.wiki.join("Notes.md"), ORIGINAL).unwrap();
+        fs::write(fixture.wiki.join("Index.md"), INDEX).unwrap();
+        fixture
+    }
+
+    fn edit(f: &Fixture, target: &str, script: &str) -> Output {
+        fs::write(&f.editor, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        let mut command = f.command();
+        command
+            .env("LORE_PATH", f.home.join("other"))
+            .env("TMPDIR", &f.home)
+            .env("PROJECT", &f.wiki)
+            .env("EDITOR", &f.editor);
+        run(
+            command,
+            &["--plain", f.wiki.to_str().unwrap(), "edit", target],
+        )
+    }
+
+    #[test]
+    fn publishes_only_the_selected_markdown_and_reindexes_it() {
+        let f = project();
+        let path = f.wiki.join("Notes.md");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for target in ["./Notes.md", "Notes"] {
+            let result = edit(&f, target, r#"printf 'Revision\n' >> "$1""#);
+            assert!(result.success(), "{}", result.stderr);
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{ORIGINAL}Revision\nRevision\n")
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(f.wiki.join("Index.md")).unwrap(), INDEX);
+        assert_eq!(fs::read_dir(&f.wiki).unwrap().count(), 2);
+        assert!(!f.config.exists());
+        let root = f.wiki.to_str().unwrap();
+        assert!(f.run(&["--plain", root, "check"]).success());
+        assert_eq!(
+            f.run(&["--plain", root, "show", "Notes.md#ref"]).stdout,
+            "<a id=\"ref\"></a>\nEvidence\nRevision\nRevision\n"
+        );
+        assert!(f.run(&["--plain", root, "search", "Revision"]).success());
+    }
+
+    #[test]
+    fn filename_selection_round_trips_without_shell_expansion() {
+        let f = project();
+        for prefix in ["-", "A ", "é", "file."] {
+            for suffix in ["1", "'s", "$HOME", "(1)"] {
+                let name = format!("{prefix}{suffix}.md");
+                let path = f.wiki.join(&name);
+                fs::write(&path, &name).unwrap();
+                let result = edit(&f, &name, r#"printf '!' >> "$1""#);
+                assert!(result.success(), "{}", result.stderr);
+                assert_eq!(fs::read_to_string(&path).unwrap(), format!("{name}!"));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_before_launching_editor() {
+        let f = project();
+        let outside = f.home.join("Outside.md");
+        fs::write(&outside, "private").unwrap();
+        symlink(&outside, f.wiki.join("Link.md")).unwrap();
+        for target in [
+            "../Outside.md",
+            outside.to_str().unwrap(),
+            "Link.md",
+            "Notes.md#ref",
+            "missing",
+            "nested/Notes.md",
+            ".hidden.md",
+        ] {
+            let result = edit(&f, target, r#"touch "$PROJECT/launched""#);
+            assert!(!result.success(), "{target}");
+            assert!(!f.wiki.join("launched").exists());
+        }
+        assert_eq!(fs::read_to_string(outside).unwrap(), "private");
+    }
+
+    #[test]
+    fn failed_or_invalid_edits_leave_sources_intact() {
+        let f = project();
+        for script in [
+            r#"echo changed >> "$1"; exit 7"#,
+            r#"rm "$1""#,
+            r#": > "$1""#,
+            r#"printf '\377' >> "$1""#,
+            r#"echo 'lost anchor' > "$1""#,
+            r#"echo '[broken](Index.md#missing)' >> "$1""#,
+            r#"rm "$1"; ln -s "$PROJECT/Index.md" "$1""#,
+        ] {
+            let result = edit(&f, "Notes.md", script);
+            assert!(!result.success(), "{script}");
+            assert_eq!(
+                fs::read_to_string(f.wiki.join("Notes.md")).unwrap(),
+                ORIGINAL
+            );
+            assert_eq!(fs::read_to_string(f.wiki.join("Index.md")).unwrap(), INDEX);
+            assert_eq!(fs::read_dir(&f.wiki).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn target_replaced_by_a_symlink_during_edit_is_never_followed() {
+        let f = project();
+        let result = edit(
+            &f,
+            "Notes.md",
+            r#"
+            echo changed >> "$1"
+            rm "$PROJECT/Notes.md"
+            ln -s Index.md "$PROJECT/Notes.md"
+        "#,
+        );
+        assert!(!result.success());
+        assert!(f.wiki.join("Notes.md").is_symlink());
+        assert_eq!(fs::read_to_string(f.wiki.join("Index.md")).unwrap(), INDEX);
+    }
+
+    #[test]
+    fn unrelated_broken_links_do_not_block_a_save() {
+        let f = project();
+        fs::write(f.wiki.join("Other.md"), "[old](missing.md)").unwrap();
+        let result = edit(&f, "Notes", r#"echo new >> "$1""#);
+        assert!(result.success(), "{}", result.stderr);
+        assert_eq!(
+            fs::read_to_string(f.wiki.join("Notes.md")).unwrap(),
+            format!("{ORIGINAL}new\n")
+        );
+    }
+
+    #[test]
+    fn concurrent_change_wins_and_the_draft_is_recoverable() {
+        let f = project();
+        let result = edit(
+            &f,
+            "Notes",
+            r#"echo mine >> "$1"; echo theirs > "$PROJECT/Notes.md""#,
+        );
+        assert!(!result.success());
+        assert_eq!(
+            fs::read_to_string(f.wiki.join("Notes.md")).unwrap(),
+            "theirs\n"
+        );
+        let (_, draft) = result
+            .stderr
+            .trim()
+            .rsplit_once("draft preserved in ")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(draft).unwrap(),
+            format!("{ORIGINAL}mine\n")
+        );
+    }
+}
 
 #[test]
 fn edit_applies_changes_and_revalidates() {

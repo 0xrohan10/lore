@@ -18,9 +18,9 @@ install -m 755 target/release/lore ~/.local/bin/lore
 
 Make sure `~/.local/bin` is on your `PATH`. `lore` uses `$VISUAL`, then `$EDITOR`, and falls back to `vi` when it needs to open a document.
 
-## Read an existing Markdown wiki
+## Read and edit an existing Markdown wiki
 
-Use `--plain PATH` for each command. It ignores `LORE_PATH`, `LORE_CONFIG`, and saved settings. It never initializes the directory, writes an index or lock file, or opens an editor. Do not run `init` for this mode.
+Use `--plain PATH` for each command. It ignores `LORE_PATH`, `LORE_CONFIG`, and saved settings. Only `edit` can write a document. No initialization, index file, or lock file is needed.
 
 For CargoGrid on the Studio, run these commands in a shell:
 
@@ -37,6 +37,16 @@ cg context "shipment"
 `cg` lasts for this shell session. Use `cg show 'FILE.md'` with a filename from `cg list`, or copy a citation destination into `cg show 'FILE.md#anchor'`. Whole-file output preserves the original Markdown. Fragment output starts at the anchor and stops at the next anchor or section boundary.
 
 Lore indexes visible root-level `.md` files in memory on each command. It uses the first `# ` heading as the title and the case-sensitive filename stem as the slug. No frontmatter is required. `search` and `context` print up to five excerpts. `check` verifies inline links such as `[source](./FILE.md#anchor)` and `[local](#anchor)` against this index. It recognizes standalone HTML anchors (`<a id="anchor"></a>` or `name`) and simple hyphenated heading slugs. It does not follow external links or scan subdirectories.
+
+### Edit a page
+
+Run `cg edit` in a terminal. Type to filter the pages, use the arrow keys to select one, and press Enter to edit or Esc to cancel. To skip the picker, use `cg edit 'FILE.md'` with the exact name from `cg list`. A filename stem also works. Omit `#anchor` when editing.
+
+Lore opens a private temporary copy in `$VISUAL`, `$EDITOR`, or `vi`, in that order. Use a command that waits for the editor to close. Save and exit to publish, or exit without saving to cancel. Keep the existing citation IDs when you revise the text.
+
+Lore reloads the wiki before saving. It rejects empty pages, invalid UTF-8, unreadable pages, changes to the original, and new broken links, including references from other pages. It checks the inline link forms described above, not all Markdown syntax. Other existing broken links do not block a save. If an edit fails and a changed draft remains, Lore prints its temporary path. Copy your changes from that file into a fresh edit before the system clears temporary files.
+
+Lore locks the directory during validation and replaces one file atomically. Other programs can ignore the lock. Avoid editing the same file in another program during the save. Lore does not create, rename, or delete pages in plain mode.
 
 ## Initialize a managed wiki
 

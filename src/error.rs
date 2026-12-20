@@ -34,8 +34,14 @@ impl std::fmt::Display for Field {
 
 #[derive(Debug, ThisError)]
 pub enum Error {
-    #[error("usage: lore --plain PATH search|context|show|list|check [ARG...] (read-only)")]
+    #[error("usage: lore --plain PATH search|context|show|edit|list|check [ARG...]")]
     PlainUsage,
+    #[error("edit requires a root Markdown filename or stem without a fragment")]
+    PlainEditTarget,
+    #[error("{} changed during editing; refusing to overwrite it", path.display())]
+    EditConflict { path: PathBuf },
+    #[error("refusing to save an empty Markdown file")]
+    EmptyEdit,
     #[error("unknown Markdown anchor in `{target}`")]
     UnknownAnchor { target: String },
     // ---- filesystem ----

@@ -1,4 +1,4 @@
-//! A read-only index. Link targets are looked up in memory, never opened as paths.
+//! Link and edit targets are looked up in memory, never opened as user-supplied paths.
 use super::{
     file_stem, read_regular_file, slugify, Document, Format, Kind, Metadata, Wiki, MAX_TITLE_CHARS,
 };
@@ -6,11 +6,23 @@ use crate::error::{Error, Result, ValidationError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod edit;
+pub use edit::{edit, editable};
+
 pub fn load(root: &Path) -> Result<(Vec<Document>, Vec<ValidationError>)> {
     let metadata = fs::symlink_metadata(root).map_err(Error::io("inspect", root))?;
     if metadata.is_symlink() {
         return Err(Error::WikiDirectorySymlink { path: root.into() });
     }
+    if !metadata.is_dir() {
+        return Err(Error::WikiPathNotDirectory { path: root.into() });
+    }
+    let directory = fs::File::open(root).map_err(Error::io("open", root))?;
+    directory.lock_shared().map_err(Error::io("lock", root))?;
+    load_locked(root)
+}
+
+fn load_locked(root: &Path) -> Result<(Vec<Document>, Vec<ValidationError>)> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root).map_err(Error::io("read", root))? {
         let path = entry.map_err(Error::io("read", root))?.path();
@@ -116,6 +128,13 @@ pub fn show<'a>(documents: &'a [Document], target: &str) -> Result<&'a str> {
 }
 
 pub fn check_links(documents: &[Document]) -> Vec<ValidationError> {
+    broken_links(documents)
+        .into_iter()
+        .map(|(path, target)| ValidationError::MarkdownLink { path, target })
+        .collect()
+}
+
+fn broken_links(documents: &[Document]) -> Vec<(PathBuf, String)> {
     let mut errors = Vec::new();
     for doc in documents {
         for tail in doc.content.split("](").skip(1) {
@@ -131,10 +150,7 @@ pub fn check_links(documents: &[Document]) -> Vec<ValidationError> {
                 continue;
             };
             if !valid {
-                errors.push(ValidationError::MarkdownLink {
-                    path: doc.path.clone(),
-                    target: target.into(),
-                });
+                errors.push((doc.path.clone(), target.into()));
             }
         }
     }

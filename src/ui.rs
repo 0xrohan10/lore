@@ -98,13 +98,18 @@ fn render(query: &str, hits: &[search::SearchHit<'_>], selected: usize) -> Resul
             execute!(output, SetAttribute(Attribute::Reverse)).map_err(Error::Terminal)?;
         }
 
+        let meta = &hit.document.metadata;
+        let label = if meta.kind == crate::model::Kind::Plain {
+            format!("{}.md", meta.slug)
+        } else {
+            format!("{}/{}", meta.kind, meta.domain)
+        };
         execute!(
             output,
             Print(format!(
-                "{marker} {}  [{}/{}]\n",
-                hit.document.metadata.title,
-                hit.document.metadata.kind,
-                hit.document.metadata.domain
+                "{marker} {}  [{}]\n",
+                crate::escape_terminal_controls(&meta.title),
+                crate::escape_terminal_controls(&label)
             )),
             SetAttribute(Attribute::Reset)
         )

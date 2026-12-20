@@ -75,6 +75,10 @@ fn plain_command(arguments: &[String]) -> Result<()> {
     match command.as_str() {
         "list" | "check" if args.is_empty() => {}
         "show" if args.len() == 1 => {}
+        "edit"
+            if args.len() == 1
+                || (args.is_empty() && io::stdin().is_terminal() && io::stdout().is_terminal()) => {
+        }
         "search" | "context" => {}
         _ => return Err(Error::PlainUsage),
     }
@@ -90,6 +94,19 @@ fn plain_command(arguments: &[String]) -> Result<()> {
     }
     report_warnings(&errors);
     match command.as_str() {
+        "edit" => {
+            let selected = match args.first() {
+                Some(target) => target.clone(),
+                None => {
+                    let Some(slug) = ui::pick(&documents, "")? else {
+                        return Ok(());
+                    };
+                    format!("{slug}.md")
+                }
+            };
+            let document = plain::editable(&documents, &selected)?;
+            return plain::edit(&root, document, open_editor);
+        }
         "show" => print_document_output(plain::show(&documents, &args[0])?),
         "list" => {
             for doc in documents {
@@ -538,7 +555,7 @@ pub(crate) fn escape_terminal_controls(value: &str) -> String {
 }
 
 fn print_help() {
-    println!("Read-only Markdown: lore --plain PATH search|context|show|list|check [ARG...]\n  show accepts FILE.md or FILE.md#anchor\n");
+    println!("Markdown: lore --plain PATH search|context|show|edit|list|check [ARG...]\n  show accepts FILE.md or FILE.md#anchor\n  edit [FILE.md] opens a draft; omit FILE.md for the terminal picker\n");
     println!(
         "lore {VERSION} - local, LLM-friendly personal knowledge\n\n\
 Usage:\n  lore [QUERY]\n  lore init [PATH]\n  lore search [QUERY]\n  lore context [QUERY]\n  lore add --kind KIND --domain DOMAIN [--format FORMAT] TITLE\n  lore show SLUG\n  lore edit SLUG\n  lore remove SLUG\n  lore list\n  lore drafts [prune]\n  lore check\n\n\
