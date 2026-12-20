@@ -34,6 +34,10 @@ impl std::fmt::Display for Field {
 
 #[derive(Debug, ThisError)]
 pub enum Error {
+    #[error("usage: lore --plain PATH search|context|show|list|check [ARG...] (read-only)")]
+    PlainUsage,
+    #[error("unknown Markdown anchor in `{target}`")]
+    UnknownAnchor { target: String },
     // ---- filesystem ----
     /// `action` is the verb used in the message: "read" renders as
     /// "could not read <path>: <source>".
@@ -371,6 +375,8 @@ pub enum ValidationError {
     },
     #[error("{} links to unknown slug `[[{slug}]]`", path.display())]
     UnknownLink { path: PathBuf, slug: String },
+    #[error("{} has an unresolved Markdown link `{target}`", path.display())]
+    MarkdownLink { path: PathBuf, target: String },
 }
 
 impl ValidationError {
@@ -390,7 +396,8 @@ impl ValidationError {
             | Self::InvalidDomain { path, .. }
             | Self::PathMismatch { path, .. }
             | Self::DuplicateSlug { path, .. }
-            | Self::UnknownLink { path, .. } => Some(path),
+            | Self::UnknownLink { path, .. }
+            | Self::MarkdownLink { path, .. } => Some(path),
         }
     }
 

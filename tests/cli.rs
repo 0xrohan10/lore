@@ -12,6 +12,85 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn plain_project_is_read_only_and_separate_from_managed_wiki() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fixture.write_document("recipes", "ops", "personal", "privateword");
+    let config = fs::read(&fixture.config).unwrap();
+    let root = fixture.home.join("project");
+    fs::create_dir(&root).unwrap();
+    let source = "# Index\r\n[details](./Notes.md#ref-1)\r\n[local](#index)";
+    let notes = "<a id=\"ref-1\"></a>\n\n> Freight tracking\n\n<a id=\"ref-2\"></a>\n\nNext\n";
+    fs::write(root.join("Index.md"), source).unwrap();
+    fs::write(root.join("Notes.md"), notes).unwrap();
+    let cg =
+        |args: &[&str]| fixture.run(&[&["--plain", root.to_str().unwrap()][..], args].concat());
+    assert_eq!(cg(&["check"]).stdout, "Valid: 2 document(s)\n");
+    assert_eq!(cg(&["list"]).stdout, "Index.md\tIndex\nNotes.md\tNotes\n");
+    assert_eq!(cg(&["show", "Index.md"]).stdout, source);
+    assert_eq!(
+        cg(&["show", "./Notes.md#ref-1"]).stdout,
+        "<a id=\"ref-1\"></a>\n\n> Freight tracking\n\n"
+    );
+    for command in ["search", "context"] {
+        let result = cg(&[command, "freight"]);
+        assert!(result.success(), "{}", result.stderr);
+        assert_eq!(
+            result.stdout.lines().find_map(|s| s.strip_prefix("path: ")),
+            Some("Notes.md")
+        );
+    }
+    let missing = cg(&["context", "privateword"]);
+    assert!(missing.success() && missing.stdout.is_empty());
+    for command in ["init", "add", "edit", "rm", "drafts"] {
+        assert!(!cg(&[command, "Index"]).success());
+    }
+    assert_eq!(fs::read(&fixture.config).unwrap(), config);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(fs::read_to_string(root.join("Index.md")).unwrap(), source);
+    assert_eq!(fs::read_to_string(root.join("Notes.md")).unwrap(), notes);
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_index_excludes_nested_files_and_rejects_symlinks() {
+    let fixture = Fixture::new();
+    let nested = fixture.wiki.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("Hidden.md"), "nested").unwrap();
+    fs::write(fixture.wiki.join("Visible.md"), "visible").unwrap();
+    std::os::unix::fs::symlink(&fixture.editor, fixture.wiki.join("Outside.md")).unwrap();
+    let path = fixture.wiki.to_str().unwrap();
+    let list = fixture.run(&["--plain", path, "list"]);
+    assert!(list.success());
+    assert_eq!(list.stdout, "Visible.md\tVisible\n");
+    assert!(!fixture.run(&["--plain", path, "check"]).success());
+    let outside = fixture.run(&["--plain", path, "show", "Outside.md"]);
+    assert!(!outside.success() && outside.stdout.is_empty());
+}
+
+#[test]
+fn plain_check_rejects_missing_targets_but_retrieval_still_works() {
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.wiki).unwrap();
+    let path = fixture.wiki.to_str().unwrap();
+    let run = |args: &[&str]| fixture.run(&[&["--plain", path][..], args].concat());
+    for target in ["Missing.md", "Guide.md#missing", "#missing", "../Guide.md"] {
+        fs::write(
+            fixture.wiki.join("Guide.md"),
+            format!("# Start\n[link]({target})\n## Next Steps\nMore\n## End\n"),
+        )
+        .unwrap();
+        assert!(!run(&["check"]).success());
+        assert!(!run(&["show", target]).success());
+        assert_eq!(
+            run(&["show", "Guide#next-steps"]).stdout,
+            "## Next Steps\nMore\n"
+        );
+    }
+}
+
 const LORE: &str = env!("CARGO_BIN_EXE_lore");
 
 struct Output {

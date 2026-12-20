@@ -18,7 +18,27 @@ install -m 755 target/release/lore ~/.local/bin/lore
 
 Make sure `~/.local/bin` is on your `PATH`. `lore` uses `$VISUAL`, then `$EDITOR`, and falls back to `vi` when it needs to open a document.
 
-## Initialize
+## Read an existing Markdown wiki
+
+Use `--plain PATH` for each command. It ignores `LORE_PATH`, `LORE_CONFIG`, and saved settings. It never initializes the directory, writes an index or lock file, or opens an editor. Do not run `init` for this mode.
+
+For CargoGrid on the Studio, run these commands in a shell:
+
+```sh
+cd ~/Developer/projects/lore
+cargo build --locked --offline
+cg() { "$HOME/Developer/projects/lore/target/debug/lore" --plain "$HOME/Docs/projects/cargogrid" "$@"; }
+cg check
+cg list
+cg search "shipment"
+cg context "shipment"
+```
+
+`cg` lasts for this shell session. Use `cg show 'FILE.md'` with a filename from `cg list`, or copy a citation destination into `cg show 'FILE.md#anchor'`. Whole-file output preserves the original Markdown. Fragment output starts at the anchor and stops at the next anchor or section boundary.
+
+Lore indexes visible root-level `.md` files in memory on each command. It uses the first `# ` heading as the title and the case-sensitive filename stem as the slug. No frontmatter is required. `search` and `context` print up to five excerpts. `check` verifies inline links such as `[source](./FILE.md#anchor)` and `[local](#anchor)` against this index. It recognizes standalone HTML anchors (`<a id="anchor"></a>` or `name`) and simple hyphenated heading slugs. It does not follow external links or scan subdirectories.
+
+## Initialize a managed wiki
 
 Choose the directory that should contain your wiki:
 

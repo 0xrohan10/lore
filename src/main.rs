@@ -5,7 +5,7 @@ mod search;
 mod ui;
 
 use error::{Error, Result, ValidationError};
-use model::{Document, Format, Wiki};
+use model::{plain, Document, Format, Wiki};
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -24,6 +24,9 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: Vec<String>) -> Result<()> {
+    if arguments.first().is_some_and(|arg| arg == "--plain") {
+        return plain_command(&arguments[1..]);
+    }
     if matches!(arguments.first().map(String::as_str), Some("-h" | "--help")) {
         print_help();
         return Ok(());
@@ -63,6 +66,39 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "check" => check_command(&wiki),
         _ => search_command(&wiki, &arguments.join(" "), true),
     }
+}
+
+fn plain_command(arguments: &[String]) -> Result<()> {
+    let [path, command, args @ ..] = arguments else {
+        return Err(Error::PlainUsage);
+    };
+    match command.as_str() {
+        "list" | "check" if args.is_empty() => {}
+        "show" if args.len() == 1 => {}
+        "search" | "context" => {}
+        _ => return Err(Error::PlainUsage),
+    }
+    let root = config::normalize_input(path)?;
+    let (documents, mut errors) = plain::load(&root)?;
+    if command == "check" {
+        errors.extend(plain::check_links(&documents));
+        if !errors.is_empty() {
+            return Err(Error::Invalid(errors));
+        }
+        println!("Valid: {} document(s)", documents.len());
+        return Ok(());
+    }
+    report_warnings(&errors);
+    match command.as_str() {
+        "show" => print_document_output(plain::show(&documents, &args[0])?),
+        "list" => {
+            for doc in documents {
+                print_stdout_line(&format!("{}.md\t{}", doc.metadata.slug, doc.metadata.title));
+            }
+        }
+        _ => return print_hits(&root, &documents, &args.join(" "), command == "search"),
+    }
+    Ok(())
 }
 
 fn init_command(arguments: &[String]) -> Result<()> {
@@ -174,10 +210,19 @@ fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<()> {
     }
     let _lock = wiki.lock_shared()?;
     let documents = readable_documents(wiki)?;
-    let hits = search::search(&documents, query, 5);
+    print_hits(wiki.root(), &documents, query, interactive)
+}
+
+fn print_hits(
+    root: &Path,
+    documents: &[Document],
+    query: &str,
+    fail_on_no_match: bool,
+) -> Result<()> {
+    let hits = search::search(documents, query, 5);
 
     if hits.is_empty() {
-        if !interactive {
+        if !fail_on_no_match {
             // `context` is agent-facing: no relevant guidance is a normal answer, not a
             // command failure, so it reports on stderr and still exits successfully.
             print_stderr_line(&format!("no documents match `{query}`"));
@@ -192,17 +237,25 @@ fn search_command(wiki: &Wiki, query: &str, interactive: bool) -> Result<()> {
         let relative = hit
             .document
             .path
-            .strip_prefix(wiki.root())
+            .strip_prefix(root)
             .unwrap_or(&hit.document.path);
         let separator = if index > 0 { "\n---\n\n" } else { "" };
 
+        let meta = &hit.document.metadata;
+        let fields = if meta.kind == model::Kind::Plain {
+            String::new()
+        } else {
+            format!(
+                "kind: {}\ndomain: {}\ntags: [{}]\n",
+                meta.kind,
+                meta.domain,
+                meta.tags.join(", ")
+            )
+        };
         let output = format!(
-            "{separator}## {}\nslug: {}\nkind: {}\ndomain: {}\ntags: [{}]\npath: {}\nscore: {:.1}\n\n{}\n",
-            hit.document.metadata.title,
-            hit.document.metadata.slug,
-            hit.document.metadata.kind,
-            hit.document.metadata.domain,
-            hit.document.metadata.tags.join(", "),
+            "{separator}## {}\nslug: {}\n{fields}path: {}\nscore: {:.1}\n\n{}\n",
+            meta.title,
+            meta.slug,
             relative.display(),
             hit.score,
             hit.excerpt
@@ -485,6 +538,7 @@ pub(crate) fn escape_terminal_controls(value: &str) -> String {
 }
 
 fn print_help() {
+    println!("Read-only Markdown: lore --plain PATH search|context|show|list|check [ARG...]\n  show accepts FILE.md or FILE.md#anchor\n");
     println!(
         "lore {VERSION} - local, LLM-friendly personal knowledge\n\n\
 Usage:\n  lore [QUERY]\n  lore init [PATH]\n  lore search [QUERY]\n  lore context [QUERY]\n  lore add --kind KIND --domain DOMAIN [--format FORMAT] TITLE\n  lore show SLUG\n  lore edit SLUG\n  lore remove SLUG\n  lore list\n  lore drafts [prune]\n  lore check\n\n\

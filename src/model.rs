@@ -9,6 +9,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
+pub mod plain;
+
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 500;
 const MAX_TAGS: usize = 32;
@@ -29,6 +31,8 @@ static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[serde(skip)]
+    Plain,
     Principle,
     Recipe,
 }
@@ -48,6 +52,7 @@ impl FromStr for Kind {
 impl Kind {
     pub fn directory(self) -> &'static str {
         match self {
+            Self::Plain => "",
             Self::Principle => "principles",
             Self::Recipe => "recipes",
         }
@@ -57,6 +62,7 @@ impl Kind {
 impl std::fmt::Display for Kind {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Plain => write!(output, "plain"),
             Self::Principle => write!(output, "principle"),
             Self::Recipe => write!(output, "recipe"),
         }
@@ -295,7 +301,13 @@ impl Wiki {
     fn load(&self) -> Result<(Vec<Document>, Vec<ValidationError>)> {
         let mut paths = Vec::new();
         collect_documents(&self.root, &mut paths)?;
+        Self::load_paths(paths, |path| self.read_document(path))
+    }
 
+    fn load_paths(
+        paths: Vec<PathBuf>,
+        read: impl Fn(PathBuf) -> Result<Document>,
+    ) -> Result<(Vec<Document>, Vec<ValidationError>)> {
         let total_bytes = paths.iter().try_fold(0_u64, |total, path| {
             let primary_bytes = fs::symlink_metadata(path)
                 .map_err(Error::io("inspect", path))?
@@ -325,7 +337,7 @@ impl Wiki {
         let mut failures = Vec::new();
         for path in paths {
             let reported = path.clone();
-            match self.read_document(path) {
+            match read(path) {
                 Ok(document) => documents.push(document),
                 Err(source) => failures.push(ValidationError::Unreadable {
                     path: reported,
